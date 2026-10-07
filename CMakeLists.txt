@@ -8,6 +8,8 @@ add_executable(allocsight src/allocsight.cpp)
 target_include_directories(allocsight PRIVATE src)
 target_compile_definitions(allocsight PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN)
 
+target_link_libraries(allocsight PRIVATE ole32 oleaut32 uuid)
+
 if(MINGW)
     target_compile_options(allocsight PRIVATE -O3 -Wall -Wextra)
     target_link_options(allocsight PRIVATE -municode -static -s)

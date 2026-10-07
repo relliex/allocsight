@@ -1,9 +1,20 @@
-// SPDX-License-Identifier: MIT
-// AllocSight - High-Concurrency Disk Allocation & AI Space Cleanup Engine
-// Copyright (c) 2026 AllocSight Contributors
+#ifndef UNICODE
+#define UNICODE
+#endif
+#ifndef _UNICODE
+#define _UNICODE
+#endif
+#define INITGUID
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <propidl.h>
+#include <portabledevice.h>
+#include <portabledeviceapi.h>
+#include <portabledevicetypes.h>
 
 #include "alloc_types.hpp"
 #include "alloc_scanner.hpp"
+#include "alloc_wpd.hpp"
 #include "alloc_filter.hpp"
 #include "alloc_views.hpp"
 #include <chrono>
@@ -54,6 +65,7 @@ OPTIONS:
       --ads                Inspect NTFS Alternate Data Streams (FindFirstStreamW)
       --hardlinks          Deduplicate NTFS hard links (prevents WinSxS double counting)
       --logical            Rank/display by logical size instead of cluster size
+      --unlocaldisk        Enable scanning non-local / portable devices (MTP smartphones, WPD)
   -j, --json               Emit structured JSON (with file:/// URIs) for AI agents
   -q, --quiet              Suppress stderr scan telemetry summary
 
@@ -110,6 +122,7 @@ int wmain(int argc, wchar_t* argv[]) {
     std::string filterExpr;
     std::wstring outputPath;
     std::vector<std::wstring> positional;
+    bool unlocalDisk = false;
 
     for (size_t idx = 0; idx < args.size(); ++idx) {
         if (idx == cmdArgIdx) continue;
@@ -136,6 +149,8 @@ int wmain(int argc, wchar_t* argv[]) {
             scanCfg.detectHardLinks = true;
         } else if (a == "--logical") {
             renderOpts.useLogical = true;
+        } else if (a == "--unlocaldisk" || a == "--unlocal") {
+            unlocalDisk = true;
         } else if (a == "-j" || a == "--json") {
             renderOpts.jsonOutput = true;
         } else if (a == "-q" || a == "--quiet") {
@@ -157,34 +172,87 @@ int wmain(int argc, wchar_t* argv[]) {
     }
 
     if (cmd == "drives") {
-        ReportEngine::renderDrives(renderOpts.jsonOutput, *outStream);
+        ReportEngine::renderDrives(renderOpts.jsonOutput, *outStream, unlocalDisk);
         return 0;
     }
 
     if (positional.empty()) {
+        if (unlocalDisk) {
+            auto wpdDevices = WpdManager::enumerateDevices();
+            if (wpdDevices.empty()) {
+                std::cerr << "[ERROR] No portable (WPD/MTP) devices detected.\n"
+                          << "Please connect your mobile device via USB and ensure it is set to 'File Transfer / MTP' mode.\n"
+                          << "Run 'allocsight drives --unlocaldisk' to check status.\n";
+                return 1;
+            } else if (wpdDevices.size() == 1) {
+                std::cerr << "[INFO] Sole portable device detected: [0] " << wideToUtf8(wpdDevices[0].friendlyName) << "\n"
+                          << "Please specify target, for example:\n"
+                          << "  allocsight " << cmd << " \"wpd:0\" --unlocaldisk\n";
+                return 0;
+            } else {
+                std::cerr << "[INFO] Multiple portable devices detected (" << wpdDevices.size() << " devices):\n";
+                for (size_t di = 0; di < wpdDevices.size(); ++di) {
+                    std::cerr << "  [" << di << "] " << wideToUtf8(wpdDevices[di].friendlyName);
+                    if (!wpdDevices[di].storages.empty()) {
+                        std::cerr << " (" << wideToUtf8(wpdDevices[di].storages[0].name) << ")";
+                    }
+                    std::cerr << "\n";
+                }
+                std::cerr << "Please specify the target device or folder, for example:\n"
+                          << "  allocsight " << cmd << " \"wpd:0\" --unlocaldisk\n"
+                          << "  allocsight " << cmd << " \"wpd:0\\DCIM\" --unlocaldisk\n";
+                return 0;
+            }
+        }
         std::cerr << "[ERROR] Missing target directory or volume path.\n";
         printBannerHelp();
+        return 1;
+    }
+
+    bool isWpd = isWpdTarget(positional[0]);
+    if (isWpd && !unlocalDisk) {
+        std::cerr << "[ERROR] Portable (WPD/MTP) device target detected ('" << wideToUtf8(positional[0]) << "').\n"
+                  << "Scanning non-local or portable devices requires the '--unlocaldisk' flag.\n\n"
+                  << "Example:\n"
+                  << "  allocsight " << cmd << " \"" << wideToUtf8(positional[0]) << "\" --unlocaldisk\n";
         return 1;
     }
 
     auto tStart = std::chrono::steady_clock::now();
     ScanTelemetry telemetry{};
     VolumeMetrics volInfo{};
-    auto root = ParallelScanner::scan(positional[0], scanCfg, telemetry, &volInfo);
+    std::unique_ptr<FsNode> root;
+    if (isWpd) {
+        root = WpdScanner::scan(positional[0], scanCfg, telemetry, &volInfo);
+    } else {
+        root = ParallelScanner::scan(positional[0], scanCfg, telemetry, &volInfo);
+    }
     auto tEnd = std::chrono::steady_clock::now();
     double secs = std::chrono::duration<double>(tEnd - tStart).count();
 
+    if (!root) {
+        std::cerr << "[ERROR] Target produced an empty or inaccessible tree.\n";
+        return 1;
+    }
+
     if (!renderOpts.jsonOutput && !scanCfg.quietMode) {
-        std::cerr << "[AllocSight scanned in " << std::fixed << std::setprecision(2) << secs << "s | "
-                  << telemetry.dirsCount.load() << " dirs, "
-                  << telemetry.filesCount.load() << " files";
-        if (telemetry.hardLinksCount.load() > 0) {
-            std::cerr << ", " << telemetry.hardLinksCount.load() << " hardlinks deduped ("
-                      << humanBytes(telemetry.hardLinksBytesSaved.load()) << " saved)";
+        if (isWpd) {
+            std::cerr << "[AllocSight scanned portable device in " << std::fixed << std::setprecision(2) << secs << "s | "
+                      << telemetry.dirsCount.load() << " dirs, "
+                      << telemetry.filesCount.load() << " files | "
+                      << "Data=" << humanBytes(telemetry.logicalTotal.load()) << "]\n";
+        } else {
+            std::cerr << "[AllocSight scanned in " << std::fixed << std::setprecision(2) << secs << "s | "
+                      << telemetry.dirsCount.load() << " dirs, "
+                      << telemetry.filesCount.load() << " files";
+            if (telemetry.hardLinksCount.load() > 0) {
+                std::cerr << ", " << telemetry.hardLinksCount.load() << " hardlinks deduped ("
+                          << humanBytes(telemetry.hardLinksBytesSaved.load()) << " saved)";
+            }
+            std::cerr << " | Threads=" << telemetry.threadsUsed << ", "
+                      << "Cluster=" << volInfo.clusterBytes << "B, "
+                      << "BackupPriv=" << (telemetry.backupPrivilegeEnabled ? "ON" : "OFF") << "]\n";
         }
-        std::cerr << " | Threads=" << telemetry.threadsUsed << ", "
-                  << "Cluster=" << volInfo.clusterBytes << "B, "
-                  << "BackupPriv=" << (telemetry.backupPrivilegeEnabled ? "ON" : "OFF") << "]\n";
     }
 
     if (!filterExpr.empty()) {
@@ -198,8 +266,8 @@ int wmain(int argc, wchar_t* argv[]) {
     }
 
     if (!root) {
-        std::cerr << "[ERROR] Target produced an empty or inaccessible tree.\n";
-        return 1;
+        std::cerr << "[ERROR] Filter matched 0 items, tree is empty.\n";
+        return 0;
     }
 
     if (cmd == "top") {

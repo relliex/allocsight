@@ -12,5 +12,5 @@ if (Test-Path "C:\mingw64\bin\g++.exe") {
 }
 
 Write-Host "[AllocSight] Compiling $SrcFile -> $OutExe ..." -ForegroundColor Cyan
-& $Gpp -O3 -s -std=c++17 -municode -static $SrcFile -o $OutExe
+& $Gpp -O3 -s -std=c++17 -municode -static $SrcFile -lole32 -loleaut32 -luuid -o $OutExe
 Write-Host "[AllocSight] Build succeeded! Binary size: $((Get-Item $OutExe).Length / 1KB) KB" -ForegroundColor Green

@@ -99,13 +99,29 @@ inline std::string escapeJson(const std::string& s) {
     return out;
 }
 
-// Convert a Windows file path into a clickable file:/// URI with percent-encoded special chars
+// Convert a Windows file path into a clickable file:/// URI (or wpd:/// for portable devices)
 inline std::string pathToFileUri(std::wstring_view winPath) {
     std::string utf8 = wideToUtf8(winPath);
-    std::string uri = "file:///";
-    uri.reserve(utf8.size() + 16);
-    for (size_t i = 0; i < utf8.size(); ++i) {
-        unsigned char c = static_cast<unsigned char>(utf8[i]);
+    std::string uri;
+    std::string_view sub = utf8;
+    if (sub.rfind("wpd:", 0) == 0 || sub.rfind("WPD:", 0) == 0) {
+        uri = "wpd:///";
+        sub.remove_prefix(4);
+    } else if (sub.rfind("[wpd:", 0) == 0 || sub.rfind("[WPD:", 0) == 0) {
+        uri = "wpd:///";
+        size_t closeB = sub.find(']');
+        if (closeB != std::string_view::npos) {
+            sub.remove_prefix(closeB + 1);
+        }
+    } else {
+        uri = "file:///";
+    }
+    while (!sub.empty() && (sub.front() == '\\' || sub.front() == '/' || sub.front() == ' ')) {
+        sub.remove_prefix(1);
+    }
+    uri.reserve(uri.size() + sub.size() + 16);
+    for (size_t i = 0; i < sub.size(); ++i) {
+        unsigned char c = static_cast<unsigned char>(sub[i]);
         if (c == '\\') {
             uri += '/';
         } else if (c == ' ') {

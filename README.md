@@ -175,6 +175,7 @@ allocsight <command> [path] [options]
 | `--ads` | *(none)* | `false` | Inspect NTFS Alternate Data Streams via `FindFirstStreamW`. |
 | `--hardlinks` | *(none)* | `false` | Deduplicate NTFS hard links (avoids double counting in WinSxS/system folders). |
 | `--logical` | *(none)* | `false` | Sort and report by logical byte length instead of cluster-allocated size. |
+| `--unlocaldisk` | *(none)* | `false` | Enable scanning non-local / portable devices (MTP smartphones, WPD). Mandatory for `wpd:` targets. |
 | `-j`, `--json` | *(none)* | `false` | Emit structured JSON output for programmatic or AI Agent consumption. |
 | `-q`, `--quiet` | *(none)* | `false` | Suppress scan telemetry summary on `stderr`. |
 
@@ -195,7 +196,24 @@ allocsight report C:\ -n 40 -o cleanup_report.md -q
 
 # 5. Filter for AI model weights (> 500 MB) modified more than 30 days ago
 allocsight top D:\ --files -f "category:AI Models; allocated>500mb; modified>30days"
+
+# 6. List mounted drives AND connected portable devices (smartphones/MTP)
+allocsight drives --unlocaldisk
+
+# 7. Scan a connected smartphone (e.g., photos folder in internal storage)
+allocsight tree "wpd:0\DCIM" -d 2 -n 20 --unlocaldisk -q
+
+# 8. Run smart cleanup diagnostics on a phone (APKs, large videos, downloads)
+allocsight analyze "wpd:0" -n 30 --unlocaldisk -q
 ```
+
+### Smartphone & Portable Storage Inspection (MTP / WPD)
+
+Smartphones connected via USB operate via the Media Transfer Protocol (MTP) within the Windows Portable Devices (WPD) namespace rather than standard block storage volumes with drive letters. AllocSight provides native zero-dependency WPD COM traversal:
+
+- **Explicit Safety Gating (`--unlocaldisk`)**: Because MTP devices communicate over serialized USB packet transactions without physical cluster allocation, scanning portable devices strictly requires the `--unlocaldisk` flag.
+- **Multiple Device Safety**: When multiple smartphones are connected, AllocSight never initiates an unbounded multi-device sweep; it lists detected devices and requires targeting a specific index (`wpd:0`, `wpd:1`) or model name (`wpd:Xiaomi`).
+- **Subfolder Targeting**: To avoid battery drain and slow USB transfers, users can directly inspect subtrees like `"wpd:0\DCIM"` or `"wpd:Xiaomi\Download"`.
 
 ---
 

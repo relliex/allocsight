@@ -158,8 +158,42 @@ allocsight <comando> [ruta] [opciones]
 | `--ads` | *(ninguno)* | `false` | Inspecciona flujos de datos alternativos NTFS mediante `FindFirstStreamW`. |
 | `--hardlinks` | *(ninguno)* | `false` | Desduplica enlaces duros NTFS (evita el doble cómputo en WinSxS o carpetas del sistema). |
 | `--logical` | *(ninguno)* | `false` | Ordena y muestra tamaños lógicos en lugar de asignación de clústeres. |
+| `--unlocaldisk` | *(ninguno)* | `false` | Habilita el escaneo de dispositivos no locales o portátiles (teléfonos móviles, almacenamiento MTP/WPD). Obligatorio para destinos `wpd:`. |
 | `-j`, `--json` | *(ninguno)* | `false` | Emite salida en formato JSON estructurado para scripts o agentes de IA. |
 | `-q`, `--quiet` | *(ninguno)* | `false` | Suprime el resumen de telemetría de escaneo en `stderr`. |
+
+### Ejemplos de Uso
+
+```powershell
+# 1. Inspeccionar volúmenes locales montados
+allocsight drives
+
+# 2. Mostrar árbol de asignación de 3 niveles en D:\ (>= 100 MB)
+allocsight tree D:\ -d 3 -m 100mb -n 20
+
+# 3. Listar los 30 archivos individuales más grandes en D:\
+allocsight top D:\ --files -n 30
+
+# 4. Generar informe Markdown de diagnóstico de limpieza en C:\
+allocsight report C:\ -n 40 -o informe_limpieza.md -q
+
+# 5. Listar discos montados Y dispositivos portátiles conectados (smartphones / MTP)
+allocsight drives --unlocaldisk
+
+# 6. Escanear un teléfono móvil conectado (ej. carpeta de fotos DCIM)
+allocsight tree "wpd:0\DCIM" -d 2 -n 20 --unlocaldisk -q
+
+# 7. Diagnóstico inteligente de limpieza en el teléfono (APK, vídeos grandes, descargas)
+allocsight analyze "wpd:0" -n 30 --unlocaldisk -q
+```
+
+### Escaneo de Smartphones y Almacenamiento Portátil (MTP / WPD)
+
+Los teléfonos conectados por USB funcionan mediante el Protocolo de Transferencia Multimedia (MTP) en el espacio de nombres de Dispositivos Portátiles de Windows (WPD) sin letras de unidad. AllocSight incluye un motor de recorrido COM WPD nativo sin dependencias externas:
+
+- **Aislamiento Seguro Explícito (`--unlocaldisk`)**: Debido a que los dispositivos MTP transfieren paquetes USB en serie sin asignación de clústeres físicos, el escaneo de dispositivos portátiles exige obligatoriamente la bandera `--unlocaldisk`.
+- **Prevención de Escaneo Masivo**: Si conecta varios teléfonos simultáneamente, AllocSight **nunca** escaneará todos a ciegas; listará los dispositivos disponibles y le solicitará especificar el índice (`wpd:0`) o modelo (`wpd:Xiaomi`).
+- **Navegación Directa a Subcarpetas**: Puede apuntar directamente a subdirectorios internos (ej. `"wpd:0\DCIM"` o `"wpd:0\Download"`) para evitar esperas y ahorrar batería.
 
 ---
 

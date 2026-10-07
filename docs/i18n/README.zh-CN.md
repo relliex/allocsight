@@ -175,6 +175,7 @@ allocsight <command> [path] [options]
 | `--ads` | *(无)* | `false` | 使用 `FindFirstStreamW` 扫描 NTFS 备用数据流。 |
 | `--hardlinks` | *(无)* | `false` | 去重 NTFS 硬链接（防止 WinSxS / 系统目录重复累加物理大小）。 |
 | `--logical` | *(无)* | `false` | 按逻辑字节大小而非物理簇分配大小进行排序和展示。 |
+| `--unlocaldisk` | *(无)* | `false` | 启用非本地 / 便携式设备（智能手机、MTP/WPD 存储）扫描。扫描 `wpd:` 目标时强制必需。 |
 | `-j`, `--json` | *(无)* | `false` | 输出结构化 JSON，供程序或 AI Agent 解析调用。 |
 | `-q`, `--quiet` | *(无)* | `false` | 静默模式，不在 `stderr` 输出扫描耗时与遥测摘要。 |
 
@@ -195,7 +196,24 @@ allocsight report C:\ -n 40 -o cleanup_report.md -q
 
 # 5. 筛选 D:\ 盘中大于 500 MB 且超过 30 天未修改的 AI 模型权重文件
 allocsight top D:\ --files -f "category:AI Models; allocated>500mb; modified>30days"
+
+# 6. 查看所有本地磁盘以及当前已连接的便携设备（手机 / MTP 内部存储）
+allocsight drives --unlocaldisk
+
+# 7. 扫描连接的手机（如相册照片目录）
+allocsight tree "wpd:0\DCIM" -d 2 -n 20 --unlocaldisk -q
+
+# 8. 对手机内部存储运行智能清理诊断（排查冗余安装包 APK、大视频、重复下载）
+allocsight analyze "wpd:0" -n 30 --unlocaldisk -q
 ```
+
+### 智能手机与便携式存储扫描（MTP / WPD）
+
+通过 USB 连接的智能手机在 Windows 中基于媒体传输协议（MTP）运作于 **Windows 便携设备命名空间（WPD）**，并没有本地盘符。AllocSight 实现了原生的零依赖 WPD COM 遍历引擎：
+
+- **显式安全隔离（`--unlocaldisk`）**：由于 MTP 走的是 USB 串行数据包传输且无物理簇分配，对非本地/便携设备的扫描强制要求显式添加 `--unlocaldisk` 标志，防止与本地 NVMe 极速物理扫描预期混淆。
+- **多设备智能防呆**：如果用户同时连接了多台手机，AllocSight **绝不会**盲目全盘扫描所有设备，而是会枚举已连接设备列表，并引导用户指定特定设备编号（如 `wpd:0`、`wpd:1`）或型号名称（如 `wpd:Xiaomi`）。
+- **精准子目录直达**：为避免整机扫描过长耗电，支持直接指定手机内部子目录（如 `"wpd:0\DCIM"` 或 `"wpd:0\Download"`），秒级完成大目录占用摸底。
 
 ---
 

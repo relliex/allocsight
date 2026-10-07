@@ -5,6 +5,7 @@
 #pragma once
 #include "alloc_types.hpp"
 #include "alloc_filter.hpp"
+#include "alloc_wpd.hpp"
 #include <iostream>
 #include <fstream>
 #include <unordered_set>
@@ -41,8 +42,8 @@ public:
         return std::string(filled, '#') + std::string(width - filled, '.');
     }
 
-    // 0. Enumerate all logical drives on the system
-    static void renderDrives(bool jsonMode, std::ostream& out = std::cout) {
+    // 0. Enumerate all logical drives on the system (and portable devices if includeUnlocal is true)
+    static void renderDrives(bool jsonMode, std::ostream& out = std::cout, bool includeUnlocal = false) {
         wchar_t buf[512]{};
         DWORD len = GetLogicalDriveStringsW(511, buf);
         struct DriveRow {
@@ -82,7 +83,13 @@ public:
                     << ", \"clusterBytes\": " << r.cluster << "}"
                     << (i + 1 < rows.size() ? "," : "") << "\n";
             }
-            out << "  ]\n}\n";
+            if (includeUnlocal) {
+                out << "  ],\n";
+                WpdManager::renderWpdDrivesJson(out);
+                out << "}\n";
+            } else {
+                out << "  ]\n}\n";
+            }
             return;
         }
 
@@ -104,6 +111,10 @@ public:
                 pct
             );
             out << line;
+        }
+
+        if (includeUnlocal) {
+            WpdManager::renderWpdDrivesText(out);
         }
     }
 

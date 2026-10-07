@@ -158,8 +158,42 @@ allocsight <commande> [chemin] [options]
 | `--ads` | *(aucun)* | `false` | Inspecte les flux de données alternatifs NTFS via `FindFirstStreamW`. |
 | `--hardlinks` | *(aucun)* | `false` | Déduplique les liens matériels NTFS (évite le double comptage dans WinSxS et les dossiers système). |
 | `--logical` | *(aucun)* | `false` | Trie et affiche selon la taille logique au lieu de la taille allouée en clusters. |
+| `--unlocaldisk` | *(aucun)* | `false` | Active l'analyse des périphériques non locaux ou portables (smartphones, stockage MTP/WPD). Requis pour les cibles `wpd:`. |
 | `-j`, `--json` | *(aucun)* | `false` | Émet une sortie JSON structurée pour les scripts ou les agents IA. |
 | `-q`, `--quiet` | *(aucun)* | `false` | Supprime le résumé de télémétrie sur `stderr`. |
+
+### Exemples d'Utilisation
+
+```powershell
+# 1. Inspecter les volumes locaux montés
+allocsight drives
+
+# 2. Afficher l'arborescence à 3 niveaux sur D:\ (>= 100 Mo)
+allocsight tree D:\ -d 3 -m 100mb -n 20
+
+# 3. Lister les 30 plus gros fichiers individuels sur D:\
+allocsight top D:\ --files -n 30
+
+# 4. Générer un rapport Markdown de diagnostic de nettoyage sur C:\
+allocsight report C:\ -n 40 -o rapport_nettoyage.md -q
+
+# 5. Lister les disques montés ET les périphériques portables connectés (smartphones / MTP)
+allocsight drives --unlocaldisk
+
+# 6. Analyser un smartphone connecté (ex. dossier photos DCIM)
+allocsight tree "wpd:0\DCIM" -d 2 -n 20 --unlocaldisk -q
+
+# 7. Diagnostic intelligent de nettoyage sur téléphone (fichiers APK, vidéos lourdes, téléchargements)
+allocsight analyze "wpd:0" -n 30 --unlocaldisk -q
+```
+
+### Analyse des Smartphones et du Stockage Portable (MTP / WPD)
+
+Les smartphones connectés via USB fonctionnent selon le protocole de transfert multimédia (MTP) au sein de l'espace de noms Windows Portable Devices (WPD), sans lettres de lecteur. AllocSight intègre un moteur de parcours WPD COM natif et sans dépendance :
+
+- **Isolation de Sécurité Explicite (`--unlocaldisk`)** : Étant donné que les appareils MTP échangent des paquets USB sérialisés sans allocation de clusters physiques, l'analyse des appareils portables exige obligatoirement le drapeau `--unlocaldisk`.
+- **Prévention du Balayage Massif** : Si plusieurs téléphones sont connectés simultanément, AllocSight n'analyse **jamais** l'ensemble des appareils à l'aveugle ; il liste les appareils détectés et invite l'utilisateur à cibler un index (`wpd:0`) ou un modèle (`wpd:Xiaomi`).
+- **Ciblage Précis de Sous-Dossiers** : Vous pouvez analyser directement des sous-dossiers spécifiques (ex. `"wpd:0\DCIM"` ou `"wpd:0\Download"`) afin d'éviter les délais et d'économiser la batterie du téléphone.
 
 ---
 

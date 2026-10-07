@@ -52,3 +52,23 @@ When coordinating multiple autonomous agents or subagents to scan multiple parti
 
 4. **Always Use Quiet Mode (`-q`) in Autonomous Pipelines**:
    - AllocSight's interactive dynamic terminal ticker writes real-time progress updates to `stderr`. In headless AI agent subshell environments, passing `-q` suppresses terminal redraws and avoids console lock contention for maximum throughput.
+
+5. **Scanning Smartphones & Portable Devices (`--unlocaldisk`)**:
+   - Smartphones connected via USB use MTP (Windows Portable Devices) and do not have drive letters.
+   - To list connected portable devices:
+     ```powershell
+     .\allocsight.exe drives --unlocaldisk
+     ```
+   - To scan a mobile device, the `--unlocaldisk` flag is **strictly required**:
+     ```powershell
+     # Scan device 0 (entire internal storage)
+     .\allocsight.exe tree "wpd:0" -d 2 -m 100mb -n 20 --unlocaldisk -q
+
+     # Scan specific folder (e.g., Photos or Downloads)
+     .\allocsight.exe tree "wpd:0\DCIM" -d 2 -n 20 --unlocaldisk -q
+
+     # Smart cleanup diagnostic for APKs, large videos, downloads
+     .\allocsight.exe analyze "wpd:0" -n 30 --unlocaldisk -q
+     ```
+   - **Never scan all devices blindly**: If multiple phones are connected, specify the exact target index (`wpd:0`) or model name (`wpd:Xiaomi`).
+
