@@ -104,34 +104,20 @@ Para garantizar un rendimiento subsegundo en equipos más antiguos o de especifi
 | **AllocSight (Estándar Cuatro Núcleos)** (`-t 4`) | **4 Núcleos** (PC de oficina convencional de 4 núcleos) | **215,8 ms** | 463.392 archivos/s | 2,84x más rápido | **Finalización instantánea subsegundo; 1,9x más rápido que Python os.scandir** |
 | **AllocSight v1.1.2 (Estación de Trabajo Completa)** (`-t 16`) | **16 Núcleos** (Procesador multinúcleo moderno) | **168,4 ms** | **593.824 archivos/s** | **3,64x más rápido** | **Cola híbrida con robo de trabajo; contención de mutex reducida en >80%** |
 
-### Prueba de Estrés en Volumen Real (1,93 Millones de Archivos / 377 GB)
-
-Además de los conjuntos de prueba sintéticos, AllocSight fue sometido a pruebas de estrés en una partición NVMe de producción real de alta carga (`F:\`) con cargas heterogéneas (compilaciones de Unity, entornos Miniconda, imágenes de máquinas virtuales, pesos de modelos LLM y árboles de código fuente profundamente anidados):
-
-| Métrica | Medición Empírica en Entorno Real |
-| :--- | :--- |
-| **Volumen y Objetivo** | `F:\` (NTFS, clúster de 4.096 B, SSD NVMe) |
-| **Espacio de Datos** | **377,3 GB de Asignación Física de Clústeres** (373,3 GB de tamaño lógico) |
-| **Escala del Sistema de Archivos** | **1.934.824 Archivos + 220.024 Directorios** (**2.154.848 Nodos Totales**) |
-| **Latencia en Modo Silencioso (`-q`)** | **14,16 segundos** (`14.166 ms` medidos mediante `Measure-Command`) |
-| **Latencia con Interfaz Interactiva** | **16,06 segundos** (incluyendo el indicador dinámico de progreso ANSI en consola) |
-| **Rendimiento Real de Archivos** | **136.578 archivos/segundo** (Recorriendo **152.109 nodos/segundo**) |
-| **Arquitectura de Memoria** | Asignador de arena en bloques de 1 MB (`NodeArena`), `std::wstring_view` sin copias, bloques locales por hilo sin bloqueos |
-
 ### Guía de Topología y Escaneo Concurrente para Múltiples Agentes y Discos
 
-Cuando varios subagentes de IA autónomos escanean simultáneamente las unidades C:, D:, E: y F:, es común observar que una unidad termina muy rápido (p. ej. ~3 s) mientras que las demás parecen ralentizarse. El diagnóstico de ingeniería de AllocSight identifica cuatro factores físicos y arquitectónicos principales:
+Cuando varios subagentes de IA autónomos escanean simultáneamente múltiples particiones de disco mediante procesos en segundo plano, es común observar que una unidad termina muy rápido mientras que otras parecen ralentizarse. El diagnóstico de ingeniería de AllocSight identifica cuatro factores físicos y arquitectónicos principales:
 
 1. **Coubicación en el Mismo SSD Físico (Saturación de Canales y Bus)**:
-   - Las particiones lógicas a menudo comparten la misma unidad SSD NVMe/SATA física (p. ej., C: y D: en el Disco Físico 1; E: y F: en el Disco Físico 0).
+   - Múltiples particiones lógicas a menudo comparten el mismo controlador SSD NVMe físico (por ejemplo, dos particiones lógicas en la misma unidad SSD física).
    - Escanear concurrentemente dos particiones en el *mismo disco físico* satura la cola del controlador NVMe y destruye la lectura anticipada del kernel.
-   - **Mejor Práctica**: Escanear en paralelo particiones ubicadas en *discos físicos distintos* (p. ej., C: en Disco 1 y F: en Disco 0 en paralelo). Las particiones del mismo disco físico deben escanearse de forma secuencial.
+   - **Mejor Práctica**: Escanear en paralelo particiones ubicadas en *discos físicos distintos*. Las particiones del mismo disco físico deben escanearse de forma secuencial. Compruebe la topología de antemano con `Get-Partition | Select DiskNumber, DriveLetter`.
 2. **Sobresuscripción de Hilos de CPU (Presupuesto de Hilos)**:
-   - Cada proceso de AllocSight detecta automáticamente los núcleos de CPU (p. ej., 16 núcleos) y lanza un grupo de 16 hilos.
-   - 4 procesos simultáneos sin límite generan $4 \times 16 = 64$ hilos compitiendo ferozmente por 16 núcleos de CPU, degradando el rendimiento por cambios de contexto.
+   - Cada proceso de AllocSight detecta automáticamente los núcleos de CPU (p. ej., 16 núcleos) y lanza un grupo de trabajo coincidente.
+   - Múltiples procesos simultáneos sin límites de hilos generan docenas de hilos compitiendo ferozmente por los núcleos de CPU, saturando las cachés L1/L2/L3.
    - **Mejor Práctica**: Asignar un presupuesto de hilos con `-t <núcleos / agentes>`. En un equipo de 16 núcleos con 4 agentes, use `-t 4` (`allocsight tree C:\ -t 4 -q`), reduciendo la sobrecarga de cambios de contexto hasta un 70%.
 3. **Asimetría en la Cantidad de Archivos por Partición**:
-   - La cantidad de archivos varía enormemente entre particiones (p. ej., E:\ con 53k archivos termina en ~0,5 s, mientras que F:\ con 1,93 millones de archivos requiere ~14 s). La diferencia de tiempo refleja el volumen real de archivos y no una degradación del escáner.
+   - La cantidad de archivos varía enormemente entre diferentes volúmenes. Por ejemplo, un volumen de datos pequeño puede contener solo decenas de miles de archivos (finalizando en tiempo subsegundo), mientras que un volumen grande con dependencias profundas de desarrollo contiene millones de archivos (requiriendo 10+ segundos). La diferencia de tiempo refleja el volumen real de archivos y no una degradación del escáner.
 4. **Sobrecarga de Minifiltros en el Volumen del Sistema (C:)**:
    - La unidad del sistema (`C:\`) sufre latencia adicional debido a la inspección del controlador minifiltro de Windows Defender (`WdFilter.sys`), la paginación activa del sistema operativo y las comprobaciones de listas de control de acceso (ACL) en directorios protegidos.
 

@@ -19,7 +19,7 @@ Use `allocsight.exe` to perform sub-second, cluster-accurate disk space analysis
    ```
 3. **Smart cleanup diagnostic (SAFE caches vs. REVIEW archives/artifacts)**:
    ```powershell
-   .\allocsight.exe analyze F:\ -n 40 -q
+   .\allocsight.exe analyze D:\ -n 40 -q
    ```
 4. **Generate a clickable Markdown report (`file:///` links)**:
    ```powershell
@@ -34,7 +34,7 @@ Use `allocsight.exe` to perform sub-second, cluster-accurate disk space analysis
 
 ## Multi-Agent & Multi-Drive Scanning Best Practices
 
-When coordinating multiple autonomous agents or subagents to scan multiple partitions (e.g., C:, D:, E:, F:) concurrently:
+When coordinating multiple autonomous agents or subagents to scan multiple partitions concurrently:
 
 1. **Thread Budgeting (`-t <cores / agents>`)**:
    - By default, AllocSight auto-detects total logical CPU cores (e.g. 16 cores) and allocates worker threads accordingly.
@@ -42,12 +42,12 @@ When coordinating multiple autonomous agents or subagents to scan multiple parti
    - **Recommendation**: Explicitly divide available CPU cores among concurrent agents. For example, on a 16-core system scanning 4 drives, specify `-t 4` for each agent: `.\allocsight.exe tree C:\ -t 4 -q`.
 
 2. **Physical Disk Colocation Awareness**:
-   - Logical drives often share the same underlying physical NVMe/SATA SSD (for example, C: and D: on Disk 1; E: and F: on Disk 0).
+   - Multiple logical drive partitions often share the same underlying physical NVMe/SATA SSD (for example, two logical partitions sharing the same physical drive).
    - Running concurrent I/O scans on two partitions on the *same physical disk* saturates the NVMe controller and flash memory channels, destroying read-ahead caching and degrading throughput.
-   - **Recommendation**: Concurrently scan partitions located on *distinct physical disks* (e.g., scan C: and F: simultaneously), while scanning partitions on the same physical disk sequentially (e.g., scan D: after C:, or F: after E:). Check disk topology beforehand via `Get-Partition | Select DiskNumber, DriveLetter`.
+   - **Recommendation**: Concurrently scan partitions located on *distinct physical disks*, while scanning partitions on the same physical disk sequentially. Check disk topology beforehand via `Get-Partition | Select DiskNumber, DriveLetter`.
 
 3. **Expect File Count & System Drive Asymmetry**:
-   - Partition file counts vary by orders of magnitude (e.g., E:\ with 53k files finishes in ~0.5s, while F:\ with 1.93M files takes ~14s). Do not mistake large file-count volume traversal for a stalled subagent.
+   - Partition file counts vary by orders of magnitude (e.g., a lightweight data partition with 50k files finishes in sub-second time, while a heavily loaded partition with 1M+ files takes 10+ seconds). Do not mistake large file-count volume traversal for a stalled subagent.
    - The system drive (C:\) incurs additional latency from Windows Defender minifilter inspections (`WdFilter.sys`), OS background I/O, and ACL access checks on protected system directories.
 
 4. **Always Use Quiet Mode (`-q`) in Autonomous Pipelines**:

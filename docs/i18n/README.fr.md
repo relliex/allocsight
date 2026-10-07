@@ -104,34 +104,20 @@ Pour garantir des performances sub-seconde sur des configurations modestes ou an
 | **AllocSight (Quad-Cœur Standard)** (`-t 4`) | **4 Cœurs** (PC bureautique standard à 4 cœurs) | **215,8 ms** | 463 392 fichiers/s | 2,84x plus rapide | **Exécution instantanée sub-seconde ; 1,9x plus rapide que Python os.scandir** |
 | **AllocSight v1.1.2 (Station de Travail Complète)** (`-t 16`) | **16 Cœurs** (Processeur multicœur moderne) | **168,4 ms** | **593 824 fichiers/s** | **3,64x plus rapide** | **File hybride avec vol de travail ; contention de verrouillage réduite de >80%** |
 
-### Test de Charge sur Volume Réel (1,93 Million de Fichiers / 377 Go)
-
-En plus des jeux de données synthétiques, AllocSight a été soumis à des tests d'endurance sur une partition NVMe de production réelle fortement sollicitée (`F:\`) regroupant des charges de travail hétérogènes (projets du moteur Unity, environnements virtuels Miniconda, images de machines virtuelles, points de contrôle de modèles LLM et arborescences de code source profondes) :
-
-| Métrique | Mesure Empirique en Conditions Réelles |
-| :--- | :--- |
-| **Volume et Cible** | `F:\` (NTFS, clusters de 4 096 o, SSD NVMe) |
-| **Empreinte de Données** | **377,3 Go d'Allocation Physique de Clusters** (373,3 Go d'espace logique) |
-| **Échelle du Système de Fichiers** | **1 934 824 Fichiers + 220 024 Répertoires** (**2 154 848 Nœuds au Total**) |
-| **Latence en Mode Silencieux (`-q`)** | **14,16 secondes** (`14 166 ms` mesurés avec `Measure-Command`) |
-| **Latence avec Console Interactive** | **16,06 secondes** (incluant le rafraîchissement dynamique ANSI de la progression) |
-| **Débit Réel de Traitement** | **136 578 fichiers/seconde** (Parcours global de **152 109 nœuds/seconde**) |
-| **Architecture Mémoire** | Allocateur d'arène par blocs de 1 Mo (`NodeArena`), vues de chaînes sans copie `std::wstring_view`, fusion sans verrou par thread |
-
 ### Guide de Topologie et d'Exécution Concurrente Multi-Agents et Multi-Disques
 
-Lorsqu'un essaim d'agents IA autonomes (par exemple 4 sous-agents analysant simultanément les lecteurs C:, D:, E: et F:) inspecte le système, il est fréquent qu'un lecteur se termine très rapidement (ex. ~3 s) tandis que les autres semblent ralentir considérablement. L'analyse technique d'AllocSight révèle quatre facteurs physiques et architecturaux déterminants :
+Lorsqu'un essaim d'agents IA autonomes inspecte simultanément plusieurs partitions de disque via des sous-agents en arrière-plan, il est fréquent qu'un lecteur se termine très rapidement tandis que les autres semblent ralentir. L'analyse technique d'AllocSight révèle quatre facteurs physiques et architecturaux déterminants :
 
 1. **Co-localisation sur le Même SSD Physique (Saturation des Canaux et du Bus)** :
-   - Les partitions logiques partagent souvent le même contrôleur physique NVMe/SATA (ex. C: et D: sur le Disque Physique 1 ; E: et F: sur le Disque Physique 0).
+   - Plusieurs partitions logiques partagent souvent le même contrôleur physique NVMe (par exemple, deux partitions logiques résidant sur le même SSD physique).
    - Analyser simultanément deux partitions situées sur le *même disque physique* sature la file d'attente du contrôleur NVMe et détruit la pré-lecture séquentielle du noyau.
-   - **Bonne Pratique** : Paralléliser l'analyse sur des partitions situées sur des *disques physiques distincts* (ex. C: et F: en parallèle). Les partitions partageant le même disque physique doivent être analysées séquentiellement.
+   - **Bonne Pratique** : Paralléliser l'analyse sur des partitions situées sur des *disques physiques distincts*. Les partitions partageant le même disque physique doivent être analysées séquentiellement. Vérifiez la topologie au préalable via `Get-Partition | Select DiskNumber, DriveLetter`.
 2. **Surallocation de Threads CPU (Budget de Threads)** :
-   - Chaque instance d'AllocSight détecte automatiquement les cœurs logiques du processeur (ex. 16 cœurs) et démarre 16 threads de travail.
-   - 4 processus simultanés non limités créent $4 \times 16 = 64$ threads se disputant férocement 16 cœurs CPU, provoquant des changements de contexte massifs et l'invalidation des caches L1/L2/L3.
+   - Chaque instance d'AllocSight détecte automatiquement les cœurs logiques du processeur (ex. 16 cœurs) et démarre un groupe de threads de travail adapté.
+   - Plusieurs processus simultanés non limités créent des dizaines de threads se disputant férocement les cœurs CPU, provoquant des changements de contexte massifs et l'invalidation des caches L1/L2/L3.
    - **Bonne Pratique** : Allouer un budget de threads avec `-t <cœurs / agents>`. Par exemple, sur une machine 16 cœurs avec 4 agents, spécifiez `-t 4` (`allocsight tree C:\ -t 4 -q`), ce qui réduit la pénalité de commutation de contexte jusqu'à 70%.
 3. **Asymétrie du Volume de Fichiers par Lecteur** :
-   - Le nombre de fichiers varie de façon spectaculaire d'un lecteur à l'autre (ex. E:\ avec 53 000 fichiers se termine en ~0,5 s, alors que F:\ avec 1,93 million de fichiers nécessite ~14 s). L'écart de temps reflète le volume réel de métadonnées et non un blocage du processus.
+   - Le nombre de fichiers varie de façon spectaculaire d'un volume à l'autre. Par exemple, un petit volume de données ne contient que quelques dizaines de milliers de fichiers (se terminant en une fraction de seconde), alors qu'un grand volume contenant de profondes dépendances de développement contient des millions de fichiers (nécessitant plus de 10 secondes). L'écart de temps reflète le volume réel de métadonnées et non un blocage du processus.
 4. **Surcoût du Mini-filtre Antivirus sur le Volume Système (C:)** :
    - Le lecteur système (`C:\`) subit une latence additionnelle due à l'interception systématique des appels d'énumération par le pilote mini-filtre de Windows Defender (`WdFilter.sys`), à la pagination active de la mémoire virtuelle de l'OS et aux vérifications des descripteurs de sécurité (ACL) sur les répertoires système protégés.
 

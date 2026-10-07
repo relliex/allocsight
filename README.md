@@ -106,34 +106,20 @@ To evaluate how AllocSight performs on older, lower-spec hardware (such as 10-ye
 | **AllocSight (Quad-Core Standard)** (`-t 4`) | **4 Cores** (Mainstream quad-core office PC) | **215.8 ms** | 463,392 files/s | 2.84x faster | **Instant sub-second finish; 1.9x faster than Python os.scandir** |
 | **AllocSight v1.1.2 (Full Workstation)** (`-t 16`) | **16 Cores** (Modern multi-core processor) | **168.4 ms** | **593,824 files/s** | **3.64x faster** | **Hybrid work-stealing queue; mutex contention reduced by >80%** |
 
-### Real-World Full-Volume Stress Benchmark (1.93 Million Files / 377 GB)
-
-In addition to synthetic benchmark corpora, AllocSight was stress-tested against a live, heavily populated production NVMe partition (`F:\`) containing heterogeneous workloads (Unity game builds, Miniconda environments, VM images, LLM model checkpoints, and deeply nested source trees):
-
-| Metric | Real-World Empirical Measurement |
-| :--- | :--- |
-| **Volume & Target** | `F:\` (NTFS, 4,096 B Cluster Size, NVMe SSD) |
-| **Data Footprint** | **377.3 GB Physical Cluster Allocation** (373.3 GB Logical File Size) |
-| **Filesystem Scale** | **1,934,824 Files + 220,024 Directories** (**2,154,848 Total Nodes**) |
-| **Headless Scan Latency (`-q`)** | **14.16 seconds** (`14,166 ms` measured via `Measure-Command`) |
-| **Interactive Scan Latency** | **16.06 seconds** (including dynamic ANSI console progress ticker) |
-| **Real-World File Throughput** | **136,578 files/second** (Traversing **152,109 nodes/second**) |
-| **Memory Architecture** | 1 MB chunk arena allocator (`NodeArena`), zero-copy `std::wstring_view`, lockless thread-local chunks |
-
 ### Multi-Agent & Multi-Drive High-Concurrency Scanning (Agent Topology Guide)
 
-When autonomous AI agent swarms (e.g. multi-agent systems scanning C:, D:, E:, and F: simultaneously via background subagents) perform whole-system disk reconnaissance, a common phenomenon is that one drive finishes very quickly (e.g. ~3s) while other drives appear to slow down. AllocSight's engineering diagnostic reveals four primary physical and architectural factors:
+When autonomous AI agent swarms (e.g. multi-agent systems scanning multiple drive partitions simultaneously via background subagents) perform whole-system disk reconnaissance, a common phenomenon is that one drive finishes very quickly while other drives appear to slow down. AllocSight's engineering diagnostic reveals four primary physical and architectural factors:
 
 1. **Physical SSD Colocation (Bus & Flash Channel Contention)**:
-   - Partitions frequently share the same underlying physical NVMe controller (e.g., C: and D: on Physical Disk 1; E: and F: on Physical Disk 0).
+   - Multiple logical drive partitions frequently share the same underlying physical NVMe controller (for example, two logical partitions residing on the same physical SSD).
    - Running concurrent I/O scanners against two partitions residing on the *same physical disk* saturates the NVMe controller queue depth and destroys kernel read-ahead prefetching.
-   - **Best Practice**: Concurrently scan partitions located on *distinct physical disks* (e.g., C: on Disk 1 and F: on Disk 0 concurrently). Partitions sharing the same physical disk should be scanned sequentially.
+   - **Best Practice**: Concurrently scan partitions located on *distinct physical disks*. Partitions sharing the same physical disk should be scanned sequentially. Check disk topology beforehand via `Get-Partition | Select DiskNumber, DriveLetter`.
 2. **CPU Thread Oversubscription (Thread Budgeting)**:
-   - Each AllocSight process auto-detects system CPU cores (e.g. 16 cores) and launches a 16-worker pool.
-   - 4 concurrent processes without thread limits spawn $4 \times 16 = 64$ threads, causing fierce contention for 16 CPU cores and thrashing L1/L2/L3 caches.
+   - Each AllocSight process auto-detects system CPU cores (e.g. 16 cores) and launches a matching worker pool.
+   - Multiple concurrent processes without thread limits spawn dozens of threads, causing fierce contention for CPU cores and thrashing L1/L2/L3 caches.
    - **Best Practice**: Budget worker threads across agents with `-t <cores / agents>`. For example, on a 16-core workstation running 4 subagents, pass `-t 4` (`allocsight tree C:\ -t 4 -q`), which reduces thread switching overhead by up to 70%.
 3. **Partition File Count Asymmetry**:
-   - Different drives have drastically different file counts. For example, a media/archive drive may contain only 50,000 files (finishing in ~0.5s), whereas a development drive with Miniconda environments and `node_modules` contains 1,930,000+ files (taking ~14s). The difference in completion time reflects file count disparity rather than performance degradation.
+   - Different volumes have drastically different file counts. For example, a small data volume may contain only tens of thousands of files (finishing in sub-second time), whereas a large volume with deep development dependencies contains millions of files (taking 10+ seconds). The difference in completion time reflects file count disparity rather than performance degradation.
 4. **System Volume (C:) Minifilter Overhead**:
    - The OS system drive (`C:\`) incurs substantial latency from Windows Defender minifilter driver inspection (`WdFilter.sys`), active OS virtual memory paging, and NTFS access control list (ACL) security checks on protected system directories.
 
