@@ -29,21 +29,8 @@
 
 namespace allocsight {
 
-// Check if a path specifies a WPD / MTP portable device (e.g., "wpd:0", "wpd:Xiaomi\DCIM")
-inline bool isWpdTarget(std::wstring_view p) {
-    while (!p.empty() && (p.front() == L' ' || p.front() == L'"' || p.front() == L'\'')) {
-        p.remove_prefix(1);
-    }
-    if (p.size() >= 4) {
-        if ((p[0] == L'w' || p[0] == L'W') &&
-            (p[1] == L'p' || p[1] == L'P') &&
-            (p[2] == L'd' || p[2] == L'D') &&
-            (p[3] == L':')) {
-            return true;
-        }
-    }
-    return false;
-}
+// Forward declaration
+class WpdManager;
 
 // Lightweight COM pointer wrapper for automatic Release()
 template <typename T>
@@ -112,6 +99,7 @@ public:
             pKeys->Add(WPD_OBJECT_ORIGINAL_FILE_NAME);
             pKeys->Add(WPD_OBJECT_CONTENT_TYPE);
             pKeys->Add(WPD_FUNCTIONAL_OBJECT_CATEGORY);
+            pKeys->Add(WPD_STORAGE_DESCRIPTION);
             pKeys->Add(WPD_STORAGE_CAPACITY);
             pKeys->Add(WPD_STORAGE_FREE_SPACE_IN_BYTES);
         }
@@ -138,6 +126,9 @@ public:
         if (FAILED(CoCreateInstance(CLSID_PortableDeviceManager, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&pMgr))) || !pMgr) {
             return result;
         }
+
+        // Force PnP device list refresh to detect freshly plugged or mode-switched phones
+        pMgr->RefreshDeviceList();
 
         DWORD devCount = 0;
         if (FAILED(pMgr->GetDevices(nullptr, &devCount)) || devCount == 0) {
@@ -229,6 +220,10 @@ public:
                                                     strName = sName;
                                                     CoTaskMemFree(sName);
                                                     sName = nullptr;
+                                                } else if (SUCCEEDED(pVals->GetStringValue(WPD_STORAGE_DESCRIPTION, &sName)) && sName && *sName) {
+                                                    strName = sName;
+                                                    CoTaskMemFree(sName);
+                                                    sName = nullptr;
                                                 } else if (SUCCEEDED(pVals->GetStringValue(WPD_OBJECT_ORIGINAL_FILE_NAME, &sName)) && sName && *sName) {
                                                     strName = sName;
                                                     CoTaskMemFree(sName);
@@ -260,6 +255,22 @@ public:
         }
 
         return result;
+    }
+
+    static bool hasMatchingDeviceOrStorage(std::wstring_view seg) {
+        if (seg.empty()) return false;
+        auto devs = enumerateDevices();
+        std::wstring lowSeg = wideLower(seg);
+        for (const auto& d : devs) {
+            if (wideLower(d.friendlyName) == lowSeg ||
+                wideLower(d.friendlyName).find(lowSeg) != std::wstring::npos) {
+                return true;
+            }
+            for (const auto& st : d.storages) {
+                if (wideLower(st.name) == lowSeg) return true;
+            }
+        }
+        return false;
     }
 
     static void renderWpdDrivesText(std::ostream& out) {
@@ -350,6 +361,51 @@ public:
     }
 };
 
+// Check if a path specifies a WPD / MTP portable device (e.g., "wpd:0", "wpd:Xiaomi\DCIM", "此电脑\ANG-AN00\内部存储")
+inline bool isWpdTarget(std::wstring_view p) {
+    while (!p.empty() && (p.front() == L' ' || p.front() == L'"' || p.front() == L'\'')) {
+        p.remove_prefix(1);
+    }
+    while (!p.empty() && (p.back() == L' ' || p.back() == L'"' || p.back() == L'\'')) {
+        p.remove_suffix(1);
+    }
+    if (p.empty()) return false;
+
+    // 1. Explicit wpd: prefix
+    if (p.size() >= 4) {
+        if ((p[0] == L'w' || p[0] == L'W') &&
+            (p[1] == L'p' || p[1] == L'P') &&
+            (p[2] == L'd' || p[2] == L'D') &&
+            (p[3] == L':')) {
+            return true;
+        }
+    }
+
+    // 2. Windows Explorer Shell "This PC" / "此电脑" / "计算机" / "我的电脑" prefix
+    if (p.rfind(L"此电脑\\", 0) == 0 || p.rfind(L"此电脑/", 0) == 0 || p == L"此电脑" ||
+        p.rfind(L"This PC\\", 0) == 0 || p.rfind(L"This PC/", 0) == 0 || p == L"This PC" ||
+        p.rfind(L"计算机\\", 0) == 0 || p.rfind(L"计算机/", 0) == 0 || p == L"计算机" ||
+        p.rfind(L"我的电脑\\", 0) == 0 || p.rfind(L"我的电脑/", 0) == 0 || p == L"我的电脑" ||
+        p.rfind(L"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}", 0) == 0 ||
+        p.rfind(L"\\\\?\\usb#", 0) == 0) {
+        return true;
+    }
+
+    // 3. Local drive paths (e.g. C:\) or UNC paths (\\server\share) are NOT portable targets
+    if (p.size() >= 2 && p[1] == L':') {
+        return false;
+    }
+    if (p.rfind(L"\\\\", 0) == 0) {
+        return false;
+    }
+
+    // 4. Check if first segment matches any detected portable device or storage
+    std::wstring_view firstSeg = p;
+    size_t sl = firstSeg.find_first_of(L"/\\");
+    if (sl != std::wstring_view::npos) firstSeg = firstSeg.substr(0, sl);
+    return WpdManager::hasMatchingDeviceOrStorage(firstSeg);
+}
+
 class WpdScanner {
 private:
     struct FolderQueueItem {
@@ -374,7 +430,7 @@ public:
                                         VolumeMetrics* volMetrics) {
         CoInitializeEx(nullptr, COINIT_MULTITHREADED);
 
-        // 1. Parse target "wpd:<selector>[\subpath]"
+        // 1. Parse target "wpd:<selector>[\subpath]" or "此电脑\<dev>[\<subpath>]"
         std::wstring clean = target;
         while (!clean.empty() && (clean.front() == L' ' || clean.front() == L'"' || clean.front() == L'\'')) {
             clean.erase(clean.begin());
@@ -383,23 +439,30 @@ public:
             clean.pop_back();
         }
 
-        if (clean.size() < 4 || (clean.substr(0, 4) != L"wpd:" && clean.substr(0, 4) != L"WPD:")) {
-            std::cerr << "[ERROR] Invalid WPD target format: " << wideToUtf8(target) << "\n";
-            return nullptr;
+        std::wstring rest = clean;
+        if (rest.size() >= 4 && (rest.substr(0, 4) == L"wpd:" || rest.substr(0, 4) == L"WPD:")) {
+            rest = rest.substr(4);
+        } else if (rest.rfind(L"此电脑\\", 0) == 0 || rest.rfind(L"此电脑/", 0) == 0) {
+            rest = rest.substr(4);
+        } else if (rest == L"此电脑") {
+            rest.clear();
+        } else if (rest.rfind(L"This PC\\", 0) == 0 || rest.rfind(L"This PC/", 0) == 0) {
+            rest = rest.substr(8);
+        } else if (rest == L"This PC") {
+            rest.clear();
+        } else if (rest.rfind(L"计算机\\", 0) == 0 || rest.rfind(L"计算机/", 0) == 0) {
+            rest = rest.substr(4);
+        } else if (rest == L"计算机") {
+            rest.clear();
+        } else if (rest.rfind(L"我的电脑\\", 0) == 0 || rest.rfind(L"我的电脑/", 0) == 0) {
+            rest = rest.substr(5);
+        } else if (rest == L"我的电脑") {
+            rest.clear();
+        } else if (rest.rfind(L"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}\\", 0) == 0) {
+            rest = rest.substr(40);
         }
 
-        std::wstring rest = clean.substr(4);
         while (!rest.empty() && (rest.front() == L'/' || rest.front() == L'\\')) rest.erase(rest.begin());
-
-        std::wstring selector;
-        std::wstring subPath;
-        size_t slashPos = rest.find_first_of(L"/\\");
-        if (slashPos != std::wstring::npos) {
-            selector = rest.substr(0, slashPos);
-            subPath = rest.substr(slashPos + 1);
-        } else {
-            selector = rest;
-        }
 
         auto devices = WpdManager::enumerateDevices();
         if (devices.empty()) {
@@ -409,31 +472,44 @@ public:
         }
 
         const WpdDeviceInfo* targetDev = nullptr;
-        bool isIndex = !selector.empty();
-        for (wchar_t c : selector) {
+        std::wstring subPath;
+
+        size_t slashPos = rest.find_first_of(L"/\\");
+        std::wstring firstSeg = (slashPos != std::wstring::npos) ? rest.substr(0, slashPos) : rest;
+        std::wstring remainingSegs = (slashPos != std::wstring::npos) ? rest.substr(slashPos + 1) : L"";
+
+        bool isIndex = !firstSeg.empty();
+        for (wchar_t c : firstSeg) {
             if (c < L'0' || c > L'9') { isIndex = false; break; }
         }
 
         if (isIndex) {
-            size_t idx = static_cast<size_t>(std::stoul(selector));
+            size_t idx = static_cast<size_t>(std::stoul(firstSeg));
             if (idx < devices.size()) {
                 targetDev = &devices[idx];
+                subPath = remainingSegs;
             }
-        } else if (!selector.empty()) {
-            std::wstring lowSel = wideLower(selector);
+        } else if (!firstSeg.empty()) {
+            std::wstring lowSeg = wideLower(firstSeg);
             for (const auto& d : devices) {
-                if (wideLower(d.friendlyName).find(lowSel) != std::wstring::npos ||
-                    wideLower(d.description).find(lowSel) != std::wstring::npos) {
+                if (wideLower(d.friendlyName) == lowSeg ||
+                    wideLower(d.friendlyName).find(lowSeg) != std::wstring::npos ||
+                    wideLower(d.description).find(lowSeg) != std::wstring::npos) {
                     targetDev = &d;
+                    subPath = remainingSegs;
                     break;
                 }
             }
-        } else if (devices.size() == 1) {
+        }
+
+        if (!targetDev && devices.size() == 1) {
+            // Sole device connected: target might be whole device or start directly with a storage/folder
             targetDev = &devices[0];
+            subPath = rest;
         }
 
         if (!targetDev) {
-            std::cerr << "[ERROR] Portable device '" << wideToUtf8(selector) << "' not found.\n";
+            std::cerr << "[ERROR] Portable device '" << wideToUtf8(firstSeg) << "' not found.\n";
             std::cerr << "Connected portable devices:\n";
             for (const auto& d : devices) {
                 std::cerr << "  [" << d.index << "] " << wideToUtf8(d.friendlyName) << "\n";
@@ -472,14 +548,16 @@ public:
         auto pObjKeys = WpdManager::makeObjectKeyCollection();
 
         // 3. Setup root node and arena
-        NodeArena arena;
+        auto root = std::make_unique<FsNode>();
+        root->arena = std::make_unique<NodeArena>();
+        NodeArena& arena = *root->arena;
+
         std::wstring rootDisplayName = L"[wpd:" + std::to_wstring(targetDev->index) + L"] " + targetDev->friendlyName;
         if (!subPath.empty()) {
             rootDisplayName += L"\\" + subPath;
         }
 
         wchar_t* rBuf = arena.copyWideString(rootDisplayName.c_str(), rootDisplayName.size());
-        FsNode* root = arena.create<FsNode>();
         root->kind = EntryKind::Volume;
         root->name = std::wstring_view(rBuf, rootDisplayName.size());
 
@@ -505,7 +583,7 @@ public:
             // Whole device scan
             if (targetDev->storages.size() == 1) {
                 // If sole storage, start traversal directly from that storage to flatten unnecessary wrapper
-                queue.push_back({ targetDev->storages[0].objectId, root, 0 });
+                queue.push_back({ targetDev->storages[0].objectId, root.get(), 0 });
             } else if (targetDev->storages.size() > 1) {
                 // Multiple storages (e.g. Internal storage + SD Card) -> add each storage as a directory node
                 std::vector<FsNode*> storageNodes;
@@ -516,7 +594,7 @@ public:
                     stNode->name = std::wstring_view(sBuf, st.name.size());
                     stNode->logicalBytes = 0;
                     stNode->allocatedBytes = 0;
-                    stNode->parent = root;
+                    stNode->parent = root.get();
                     storageNodes.push_back(stNode);
                     telemetry.dirsCount.fetch_add(1, std::memory_order_relaxed);
                     queue.push_back({ st.objectId, stNode, 1 });
@@ -528,7 +606,7 @@ public:
                 }
             } else {
                 // Fallback: no probed storages, try starting from DEVICE object ID
-                queue.push_back({ WPD_DEVICE_OBJECT_ID, root, 0 });
+                queue.push_back({ WPD_DEVICE_OBJECT_ID, root.get(), 0 });
             }
         } else {
             // Specific subpath requested
@@ -543,73 +621,142 @@ public:
             }
             if (!cur.empty()) segs.push_back(cur);
 
-            // Determine root candidate containers to search from
-            std::vector<std::wstring> candidates;
-            if (!targetDev->storages.empty()) {
-                for (const auto& st : targetDev->storages) {
-                    candidates.push_back(st.objectId);
-                }
-            } else {
-                candidates.push_back(WPD_DEVICE_OBJECT_ID);
-            }
-
             std::wstring currentObj;
             bool found = false;
 
-            for (const auto& cand : candidates) {
-                std::wstring testCurrent = cand;
-                bool branchMatched = true;
+            // Direct match: does the first segment match one of the device's storage names (e.g. "内部存储")?
+            if (!segs.empty()) {
+                std::wstring lowSeg0 = wideLower(segs[0]);
+                for (const auto& st : targetDev->storages) {
+                    if (wideLower(st.name) == lowSeg0 || wideLower(st.objectId) == lowSeg0) {
+                        if (segs.size() == 1) {
+                            currentObj = st.objectId;
+                            found = true;
+                            break;
+                        } else {
+                            // Search remaining segments starting from this storage
+                            std::wstring testCurrent = st.objectId;
+                            bool branchMatched = true;
+                            for (size_t si = 1; si < segs.size(); ++si) {
+                                const auto& targetSeg = segs[si];
+                                std::wstring lowTarget = wideLower(targetSeg);
+                                bool segFound = false;
 
-                for (size_t si = 0; si < segs.size(); ++si) {
-                    const auto& targetSeg = segs[si];
-                    std::wstring lowTarget = wideLower(targetSeg);
-                    bool segFound = false;
-
-                    ComPtr<IEnumPortableDeviceObjectIDs> pEnum;
-                    if (SUCCEEDED(pContent->EnumObjects(0, testCurrent.c_str(), nullptr, &pEnum)) && pEnum) {
-                        LPWSTR objIds[64];
-                        DWORD fetched = 0;
-                        while (!segFound && SUCCEEDED(pEnum->Next(64, objIds, &fetched)) && fetched > 0) {
-                            for (DWORD k = 0; k < fetched; ++k) {
-                                if (!segFound) {
-                                    ComPtr<IPortableDeviceValues> pVals;
-                                    HRESULT hrVal = pProps->GetValues(objIds[k], pObjKeys.get(), &pVals);
-                                    if (FAILED(hrVal) || !pVals) {
-                                        pProps->GetValues(objIds[k], nullptr, &pVals);
-                                    }
-                                    if (pVals) {
-                                        LPWSTR sName = nullptr;
-                                        if (SUCCEEDED(pVals->GetStringValue(WPD_OBJECT_ORIGINAL_FILE_NAME, &sName)) && sName) {
-                                            if (wideLower(sName) == lowTarget) {
-                                                testCurrent = objIds[k];
-                                                segFound = true;
+                                ComPtr<IEnumPortableDeviceObjectIDs> pEnum;
+                                if (SUCCEEDED(pContent->EnumObjects(0, testCurrent.c_str(), nullptr, &pEnum)) && pEnum) {
+                                    LPWSTR objIds[64];
+                                    DWORD fetched = 0;
+                                    while (!segFound && SUCCEEDED(pEnum->Next(64, objIds, &fetched)) && fetched > 0) {
+                                        for (DWORD k = 0; k < fetched; ++k) {
+                                            if (!segFound) {
+                                                ComPtr<IPortableDeviceValues> pVals;
+                                                HRESULT hrVal = pProps->GetValues(objIds[k], pObjKeys.get(), &pVals);
+                                                if (FAILED(hrVal) || !pVals) pProps->GetValues(objIds[k], nullptr, &pVals);
+                                                if (pVals) {
+                                                    LPWSTR sName = nullptr;
+                                                    if (SUCCEEDED(pVals->GetStringValue(WPD_OBJECT_ORIGINAL_FILE_NAME, &sName)) && sName) {
+                                                        if (wideLower(sName) == lowTarget) {
+                                                            testCurrent = objIds[k];
+                                                            segFound = true;
+                                                        }
+                                                        CoTaskMemFree(sName);
+                                                    }
+                                                    if (!segFound && SUCCEEDED(pVals->GetStringValue(WPD_OBJECT_NAME, &sName)) && sName) {
+                                                        if (wideLower(sName) == lowTarget) {
+                                                            testCurrent = objIds[k];
+                                                            segFound = true;
+                                                        }
+                                                        CoTaskMemFree(sName);
+                                                    }
+                                                }
                                             }
-                                            CoTaskMemFree(sName);
-                                        }
-                                        if (!segFound && SUCCEEDED(pVals->GetStringValue(WPD_OBJECT_NAME, &sName)) && sName) {
-                                            if (wideLower(sName) == lowTarget) {
-                                                testCurrent = objIds[k];
-                                                segFound = true;
-                                            }
-                                            CoTaskMemFree(sName);
+                                            CoTaskMemFree(objIds[k]);
                                         }
                                     }
                                 }
-                                CoTaskMemFree(objIds[k]);
+
+                                if (!segFound) {
+                                    branchMatched = false;
+                                    break;
+                                }
+                            }
+
+                            if (branchMatched) {
+                                currentObj = testCurrent;
+                                found = true;
+                                break;
                             }
                         }
                     }
+                }
+            }
 
-                    if (!segFound) {
-                        branchMatched = false;
-                        break;
+            if (!found) {
+                // Determine root candidate containers to search from
+                std::vector<std::wstring> candidates;
+                if (!targetDev->storages.empty()) {
+                    for (const auto& st : targetDev->storages) {
+                        candidates.push_back(st.objectId);
                     }
+                } else {
+                    candidates.push_back(WPD_DEVICE_OBJECT_ID);
                 }
 
-                if (branchMatched) {
-                    currentObj = testCurrent;
-                    found = true;
-                    break;
+                for (const auto& cand : candidates) {
+                    std::wstring testCurrent = cand;
+                    bool branchMatched = true;
+
+                    for (size_t si = 0; si < segs.size(); ++si) {
+                        const auto& targetSeg = segs[si];
+                        std::wstring lowTarget = wideLower(targetSeg);
+                        bool segFound = false;
+
+                        ComPtr<IEnumPortableDeviceObjectIDs> pEnum;
+                        if (SUCCEEDED(pContent->EnumObjects(0, testCurrent.c_str(), nullptr, &pEnum)) && pEnum) {
+                            LPWSTR objIds[64];
+                            DWORD fetched = 0;
+                            while (!segFound && SUCCEEDED(pEnum->Next(64, objIds, &fetched)) && fetched > 0) {
+                                for (DWORD k = 0; k < fetched; ++k) {
+                                    if (!segFound) {
+                                        ComPtr<IPortableDeviceValues> pVals;
+                                        HRESULT hrVal = pProps->GetValues(objIds[k], pObjKeys.get(), &pVals);
+                                        if (FAILED(hrVal) || !pVals) {
+                                            pProps->GetValues(objIds[k], nullptr, &pVals);
+                                        }
+                                        if (pVals) {
+                                            LPWSTR sName = nullptr;
+                                            if (SUCCEEDED(pVals->GetStringValue(WPD_OBJECT_ORIGINAL_FILE_NAME, &sName)) && sName) {
+                                                if (wideLower(sName) == lowTarget) {
+                                                    testCurrent = objIds[k];
+                                                    segFound = true;
+                                                }
+                                                CoTaskMemFree(sName);
+                                            }
+                                            if (!segFound && SUCCEEDED(pVals->GetStringValue(WPD_OBJECT_NAME, &sName)) && sName) {
+                                                if (wideLower(sName) == lowTarget) {
+                                                    testCurrent = objIds[k];
+                                                    segFound = true;
+                                                }
+                                                CoTaskMemFree(sName);
+                                            }
+                                        }
+                                    }
+                                    CoTaskMemFree(objIds[k]);
+                                }
+                            }
+                        }
+
+                        if (!segFound) {
+                            branchMatched = false;
+                            break;
+                        }
+                    }
+
+                    if (branchMatched) {
+                        currentObj = testCurrent;
+                        found = true;
+                        break;
+                    }
                 }
             }
 
@@ -618,11 +765,18 @@ public:
                 return nullptr;
             }
 
-            queue.push_back({ currentObj, root, 0 });
+            queue.push_back({ currentObj, root.get(), 0 });
         }
 
         // 5. Breadth-First-Search queue traversal
-        bool isInteractive = (!cfg.quietMode);
+        bool isInteractive = (!cfg.quietMode && _isatty(_fileno(stderr)) != 0);
+        if (isInteractive) {
+            HANDLE hErr = GetStdHandle(STD_ERROR_HANDLE);
+            DWORD mode = 0;
+            if (GetConsoleMode(hErr, &mode)) {
+                SetConsoleMode(hErr, mode | 0x0004 /* ENABLE_VIRTUAL_TERMINAL_PROCESSING */);
+            }
+        }
         auto lastTickerTime = std::chrono::steady_clock::now();
 
         while (!queue.empty()) {
@@ -707,7 +861,7 @@ public:
 
                         if (isContainer) {
                             telemetry.dirsCount.fetch_add(1, std::memory_order_relaxed);
-                            if (cfg.maxScanDepth < 0 || item.depth + 1 <= cfg.maxScanDepth) {
+                            if (cfg.maxScanDepth < 0 || item.depth + 1 < cfg.maxScanDepth) {
                                 queue.push_back({ objIds[k], childNode, item.depth + 1 });
                             }
                         } else {
@@ -723,7 +877,7 @@ public:
                     auto now = std::chrono::steady_clock::now();
                     if (std::chrono::duration_cast<std::chrono::milliseconds>(now - lastTickerTime).count() >= 120) {
                         lastTickerTime = now;
-                        std::fprintf(stderr, "\r[Scanning MTP: %llu files, %llu dirs | %s]    ",
+                        std::fprintf(stderr, "\r\x1b[2K[Scanning MTP: %llu files, %llu dirs | %s] ",
                             static_cast<unsigned long long>(telemetry.filesCount.load(std::memory_order_relaxed)),
                             static_cast<unsigned long long>(telemetry.dirsCount.load(std::memory_order_relaxed)),
                             humanBytes(telemetry.logicalTotal.load(std::memory_order_relaxed)).c_str());
@@ -740,7 +894,7 @@ public:
         }
 
         if (isInteractive) {
-            std::fprintf(stderr, "\r                                                                               \r");
+            std::fprintf(stderr, "\r\x1b[2K");
             std::fflush(stderr);
         }
 
@@ -755,9 +909,8 @@ public:
         }
 
         root->aggregateBottomUp();
-        root->arena = std::make_unique<NodeArena>(std::move(arena));
         telemetry.threadsUsed = 1;
-        return std::unique_ptr<FsNode>(root);
+        return root;
     }
 };
 

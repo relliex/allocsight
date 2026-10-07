@@ -131,6 +131,7 @@ int wmain(int argc, wchar_t* argv[]) {
             filterExpr = wideToUtf8(args[++idx]);
         } else if ((a == "-d" || a == "--depth") && idx + 1 < args.size()) {
             renderOpts.maxDepth = std::stoi(wideToUtf8(args[++idx]));
+            scanCfg.maxScanDepth = renderOpts.maxDepth;
         } else if ((a == "-n" || a == "--top") && idx + 1 < args.size()) {
             renderOpts.topLimit = std::stoi(wideToUtf8(args[++idx]));
         } else if ((a == "-m" || a == "--min-size") && idx + 1 < args.size()) {
