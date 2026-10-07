@@ -88,6 +88,39 @@ public:
         return pIdx == pattern.size();
     }
 
+    static inline wchar_t foldWide(wchar_t c) {
+        return (c >= L'A' && c <= L'Z') ? static_cast<wchar_t>(c - L'A' + L'a') : c;
+    }
+
+    static bool wildcardMatchW(std::wstring_view text, std::wstring_view pattern) {
+        size_t tIdx = 0;
+        size_t pIdx = 0;
+        size_t starIdx = std::wstring_view::npos;
+        size_t matchIdx = 0;
+
+        while (tIdx < text.size()) {
+            if (pIdx < pattern.size() && (pattern[pIdx] == L'?' || foldWide(pattern[pIdx]) == foldWide(text[tIdx]))) {
+                ++tIdx;
+                ++pIdx;
+            } else if (pIdx < pattern.size() && pattern[pIdx] == L'*') {
+                starIdx = pIdx;
+                matchIdx = tIdx;
+                ++pIdx;
+            } else if (starIdx != std::wstring_view::npos) {
+                pIdx = starIdx + 1;
+                ++matchIdx;
+                tIdx = matchIdx;
+            } else {
+                return false;
+            }
+        }
+
+        while (pIdx < pattern.size() && pattern[pIdx] == L'*') {
+            ++pIdx;
+        }
+        return pIdx == pattern.size();
+    }
+
     static bool globMatch(std::string_view text, std::string_view pattern) {
         return wildcardMatch(text, pattern);
     }
@@ -95,16 +128,16 @@ public:
     bool matchesFile(const FsNode* node) const {
         if (empty_ || !node->isFile()) return true;
 
-        std::string fname = asciiLower(wideToUtf8(node->name));
+        std::wstring_view fname = node->name;
 
-        for (const auto& exMask : excludeFileGlobs_) {
-            if (wildcardMatch(fname, exMask)) return false;
+        for (const auto& exMask : excludeFileGlobsW_) {
+            if (wildcardMatchW(fname, exMask)) return false;
         }
 
-        if (!includeFileGlobs_.empty()) {
+        if (!includeFileGlobsW_.empty()) {
             bool anyMatch = false;
-            for (const auto& inMask : includeFileGlobs_) {
-                if (wildcardMatch(fname, inMask)) {
+            for (const auto& inMask : includeFileGlobsW_) {
+                if (wildcardMatchW(fname, inMask)) {
                     anyMatch = true;
                     break;
                 }
@@ -112,17 +145,17 @@ public:
             if (!anyMatch) return false;
         }
 
-        if (!excludeDirGlobs_.empty() || !includeDirGlobs_.empty()) {
-            bool matchedDir = includeDirGlobs_.empty();
+        if (!excludeDirGlobsW_.empty() || !includeDirGlobsW_.empty()) {
+            bool matchedDir = includeDirGlobsW_.empty();
             for (const FsNode* cur = node->parent; cur != nullptr; cur = cur->parent) {
                 if (!cur->isVolume()) {
-                    std::string dname = asciiLower(wideToUtf8(cur->name));
-                    for (const auto& exD : excludeDirGlobs_) {
-                        if (wildcardMatch(dname, exD)) return false;
+                    std::wstring_view dname = cur->name;
+                    for (const auto& exD : excludeDirGlobsW_) {
+                        if (wildcardMatchW(dname, exD)) return false;
                     }
                     if (!matchedDir) {
-                        for (const auto& inD : includeDirGlobs_) {
-                            if (wildcardMatch(dname, inD)) {
+                        for (const auto& inD : includeDirGlobsW_) {
+                            if (wildcardMatchW(dname, inD)) {
                                 matchedDir = true;
                                 break;
                             }
@@ -155,12 +188,31 @@ public:
 
     std::unique_ptr<FsNode> applyToTree(const FsNode* root) const {
         if (!root) return nullptr;
-        auto out = cloneMatchingSubtree(root, true);
-        if (out) out->aggregateBottomUp();
+        auto out = std::make_unique<FsNode>();
+        out->arena = std::make_unique<NodeArena>();
+        out->kind = root->kind;
+        wchar_t* rootNameBuf = out->arena->copyWideString(root->name.data(), root->name.size());
+        out->name = std::wstring_view(rootNameBuf, root->name.size());
+        out->winAttrs = root->winAttrs;
+        out->createdAt = root->createdAt;
+        out->accessedAt = root->accessedAt;
+        out->modifiedAt = root->modifiedAt;
+        out->isAltStream = root->isAltStream;
+        out->volumeTotalBytes = root->volumeTotalBytes;
+        out->volumeFreeBytes = root->volumeFreeBytes;
+
+        for (const auto& c : root->children) {
+            FsNode* fc = cloneSubtree(c, false, *out->arena);
+            if (fc) out->appendChild(fc);
+        }
+        if (out->children.empty() && root->isContainer() && !root->isVolume() && !excludeDirGlobs_.empty()) {
+            return nullptr;
+        }
+        out->aggregateBottomUp();
         return out;
     }
 
-    std::string classifyFile(const std::wstring& fileName) const {
+    std::string classifyFile(std::wstring_view fileName) const {
         auto dot = fileName.find_last_of(L'.');
         if (dot == std::wstring::npos || dot + 1 >= fileName.size()) return "Other / Unclassified";
         std::string ext = asciiLower(wideToUtf8(fileName.substr(dot + 1)));
@@ -199,12 +251,13 @@ private:
         return 0ULL;
     }
 
-    std::unique_ptr<FsNode> cloneMatchingSubtree(const FsNode* node, bool isRoot) const {
+    FsNode* cloneSubtree(const FsNode* node, bool isRoot, NodeArena& arena) const {
         if (node->isFile()) {
             if (!matchesFile(node)) return nullptr;
-            auto copy = std::make_unique<FsNode>();
+            FsNode* copy = arena.create<FsNode>();
             copy->kind = node->kind;
-            copy->name = node->name;
+            wchar_t* nameBuf = arena.copyWideString(node->name.data(), node->name.size());
+            copy->name = std::wstring_view(nameBuf, node->name.size());
             copy->logicalBytes = node->logicalBytes;
             copy->allocatedBytes = node->allocatedBytes;
             copy->winAttrs = node->winAttrs;
@@ -223,9 +276,10 @@ private:
                 }
             }
 
-            auto copy = std::make_unique<FsNode>();
+            FsNode* copy = arena.create<FsNode>();
             copy->kind = node->kind;
-            copy->name = node->name;
+            wchar_t* nameBuf = arena.copyWideString(node->name.data(), node->name.size());
+            copy->name = std::wstring_view(nameBuf, node->name.size());
             copy->winAttrs = node->winAttrs;
             copy->createdAt = node->createdAt;
             copy->accessedAt = node->accessedAt;
@@ -235,8 +289,8 @@ private:
             copy->volumeFreeBytes = node->volumeFreeBytes;
 
             for (const auto& c : node->children) {
-                auto fc = cloneMatchingSubtree(c.get(), false);
-                if (fc) copy->appendChild(std::move(fc));
+                FsNode* fc = cloneSubtree(c, false, arena);
+                if (fc) copy->appendChild(fc);
             }
 
             if (copy->children.empty() && !isRoot) return nullptr;
@@ -282,15 +336,13 @@ private:
             size_t colon = low.find(':');
             std::string mask = trimWhitespace(low.substr(colon + 1));
             if (!mask.empty()) {
-                if (negated) excludeDirGlobs_.push_back(mask);
-                else includeDirGlobs_.push_back(mask);
+                addDirGlobInternal(mask, negated);
             }
             return;
         }
         if (low.size() > 1 && low.back() == '/') {
             std::string mask = low.substr(0, low.size() - 1);
-            if (negated) excludeDirGlobs_.push_back(mask);
-            else includeDirGlobs_.push_back(mask);
+            addDirGlobInternal(mask, negated);
             return;
         }
 
@@ -303,8 +355,7 @@ private:
                 if (cname == qname || cname.find(qname) != std::string::npos) {
                     matchedCat = true;
                     for (const auto& ext : cat.extensions) {
-                        if (negated) excludeFileGlobs_.push_back("*." + ext);
-                        else includeFileGlobs_.push_back("*." + ext);
+                        addFileGlobInternal("*." + ext, negated);
                     }
                 }
             }
@@ -328,8 +379,29 @@ private:
             return;
         }
 
-        if (negated) excludeFileGlobs_.push_back(low);
-        else includeFileGlobs_.push_back(low);
+        addFileGlobInternal(low, negated);
+    }
+
+    void addDirGlobInternal(const std::string& mask, bool negated) {
+        if (mask.empty()) return;
+        if (negated) {
+            excludeDirGlobs_.push_back(mask);
+            excludeDirGlobsW_.push_back(utf8ToWide(mask));
+        } else {
+            includeDirGlobs_.push_back(mask);
+            includeDirGlobsW_.push_back(utf8ToWide(mask));
+        }
+    }
+
+    void addFileGlobInternal(const std::string& mask, bool negated) {
+        if (mask.empty()) return;
+        if (negated) {
+            excludeFileGlobs_.push_back(mask);
+            excludeFileGlobsW_.push_back(utf8ToWide(mask));
+        } else {
+            includeFileGlobs_.push_back(mask);
+            includeFileGlobsW_.push_back(utf8ToWide(mask));
+        }
     }
 
     static bool isTimeFieldKeyword(const std::string& k) {
@@ -440,6 +512,11 @@ private:
     std::vector<std::string> excludeFileGlobs_;
     std::vector<std::string> includeDirGlobs_;
     std::vector<std::string> excludeDirGlobs_;
+
+    std::vector<std::wstring> includeFileGlobsW_;
+    std::vector<std::wstring> excludeFileGlobsW_;
+    std::vector<std::wstring> includeDirGlobsW_;
+    std::vector<std::wstring> excludeDirGlobsW_;
 
     std::vector<MetricPredicate> metricPredicates_;
     std::vector<AttributePredicate> attrPredicates_;

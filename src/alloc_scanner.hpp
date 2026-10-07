@@ -183,8 +183,10 @@ public:
         bool checkStreams = cfg.includeAltStreams && vol.supportsStreams;
 
         auto root = std::make_unique<FsNode>();
+        root->arena = std::make_unique<NodeArena>();
         root->kind = vol.isVolumeRoot ? EntryKind::Volume : EntryKind::Directory;
-        root->name = norm;
+        wchar_t* rootNameBuf = root->arena->copyWideString(norm.c_str(), norm.size());
+        root->name = std::wstring_view(rootNameBuf, norm.size());
         root->volumeTotalBytes = vol.totalCapacity;
         root->volumeFreeBytes  = vol.freeBytes;
 
@@ -208,7 +210,7 @@ public:
         std::mutex hardLinkMtx;
         std::unordered_set<uint64_t> seenFileIds;
 
-        taskQueue.push(DirTask{root.get(), norm, 0});
+        taskQueue.push(DirTask{root.get(), ensureLongPathPrefix(norm), 0});
         telemetry.dirsCount.fetch_add(1, std::memory_order_relaxed);
 
         int nThreads = (cfg.workerThreads > 0) ? cfg.workerThreads : defaultThreadCount();
@@ -248,8 +250,27 @@ public:
             });
         }
 
+        std::mutex arenaMtx;
+
         auto workerLoop = [&]() {
+            NodeArena localArena;
             std::vector<DirTask> localTasks;
+            std::vector<FsNode*> discoveredNodes;
+            std::vector<DirTask> childTasks;
+            std::wstring pathPattern;
+            std::wstring childPathBuf;
+            pathPattern.reserve(512);
+            childPathBuf.reserve(512);
+            discoveredNodes.reserve(512);
+            childTasks.reserve(64);
+            localTasks.reserve(64);
+
+            bool isBusy = false;
+
+            auto finalizeThread = [&]() {
+                std::lock_guard<std::mutex> lk(arenaMtx);
+                root->arena->mergeFrom(std::move(localArena));
+            };
 
             while (true) {
                 if (g_cancelRequested.load(std::memory_order_relaxed)) {
@@ -257,6 +278,8 @@ public:
                     std::unique_lock<std::mutex> lk(mtx);
                     finished = true;
                     cv.notify_all();
+                    lk.unlock();
+                    finalizeThread();
                     return;
                 }
 
@@ -266,6 +289,17 @@ public:
                     localTasks.pop_back();
                 } else {
                     std::unique_lock<std::mutex> lk(mtx);
+                    if (isBusy) {
+                        --busyWorkers;
+                        isBusy = false;
+                    }
+                    if (taskQueue.empty() && busyWorkers == 0) {
+                        finished = true;
+                        cv.notify_all();
+                        lk.unlock();
+                        finalizeThread();
+                        return;
+                    }
                     cv.wait(lk, [&]() {
                         return !taskQueue.empty() || finished || g_cancelRequested.load(std::memory_order_relaxed);
                     });
@@ -273,28 +307,34 @@ public:
                         telemetry.wasCancelled.store(true, std::memory_order_relaxed);
                         finished = true;
                         cv.notify_all();
+                        lk.unlock();
+                        finalizeThread();
                         return;
                     }
-                    if (taskQueue.empty() && finished) return;
+                    if (taskQueue.empty() && finished) {
+                        lk.unlock();
+                        finalizeThread();
+                        return;
+                    }
 
-                    // Batch dequeue up to 4 tasks from global queue to minimize lock contention
-                    size_t batch = (std::min)(size_t(4), taskQueue.size());
+                    // Batch dequeue up to 8 tasks from global queue to minimize lock contention
+                    size_t batch = (std::min)(size_t(8), taskQueue.size());
                     for (size_t b = 0; b < batch; ++b) {
                         localTasks.push_back(std::move(taskQueue.front()));
                         taskQueue.pop();
                     }
                     ++busyWorkers;
+                    isBusy = true;
                     task = std::move(localTasks.back());
                     localTasks.pop_back();
                 }
 
-                std::wstring pattern = (task.dirPath.rfind(L"\\\\?\\", 0) == 0)
-                    ? (task.dirPath + L"\\*")
-                    : (L"\\\\?\\" + task.dirPath + L"\\*");
+                pathPattern.assign(task.dirPath);
+                pathPattern.append(L"\\*");
 
                 WIN32_FIND_DATAW fd{};
                 HANDLE hFind = FindFirstFileExW(
-                    pattern.c_str(),
+                    pathPattern.c_str(),
                     FindExInfoBasic,
                     &fd,
                     FindExSearchNameMatch,
@@ -302,10 +342,12 @@ public:
                     FIND_FIRST_EX_LARGE_FETCH
                 );
 
-                if (hFind == INVALID_HANDLE_VALUE) {
-                    std::wstring fallback = task.dirPath + L"\\*";
+                if (hFind == INVALID_HANDLE_VALUE && task.dirPath.rfind(L"\\\\?\\", 0) != 0) {
+                    pathPattern.assign(L"\\\\?\\");
+                    pathPattern.append(task.dirPath);
+                    pathPattern.append(L"\\*");
                     hFind = FindFirstFileExW(
-                        fallback.c_str(),
+                        pathPattern.c_str(),
                         FindExInfoBasic,
                         &fd,
                         FindExSearchNameMatch,
@@ -314,8 +356,8 @@ public:
                     );
                 }
 
-                std::vector<std::unique_ptr<FsNode>> discoveredNodes;
-                std::vector<DirTask> childTasks;
+                discoveredNodes.clear();
+                childTasks.clear();
 
                 if (hFind == INVALID_HANDLE_VALUE) {
                     telemetry.accessErrors.fetch_add(1, std::memory_order_relaxed);
@@ -329,28 +371,37 @@ public:
                             continue;
                         }
 
-                        std::wstring segName(entryName);
+                        size_t nameLen = wcslen(entryName);
+                        wchar_t* nameBuf = localArena.copyWideString(entryName, nameLen);
+                        std::wstring_view segName(nameBuf, nameLen);
+
                         bool isDir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
                         bool needsPath = isDir || checkStreams || cfg.detectHardLinks || needsPhysicalQuery(fd.dwFileAttributes);
                         std::wstring childFullPath;
                         if (needsPath) {
-                            childFullPath = task.dirPath + L"\\" + segName;
+                            childPathBuf.assign(task.dirPath);
+                            childPathBuf.push_back(L'\\');
+                            childPathBuf.append(entryName, nameLen);
+                            childFullPath = childPathBuf;
                         }
 
                         if (isDir) {
-                            auto dirNode = std::make_unique<FsNode>();
+                            FsNode* dirNode = localArena.create<FsNode>();
                             dirNode->kind = EntryKind::Directory;
                             dirNode->name = segName;
                             dirNode->winAttrs = fd.dwFileAttributes;
                             dirNode->createdAt = fd.ftCreationTime;
                             dirNode->accessedAt = fd.ftLastAccessTime;
                             dirNode->modifiedAt = fd.ftLastWriteTime;
+                            dirNode->parent = task.dirNode;
 
                             if (checkStreams) {
                                 for (const auto& s : NtfsStreamInspector::enumerateStreams(childFullPath, fd.dwFileAttributes)) {
-                                    auto sNode = std::make_unique<FsNode>();
+                                    std::wstring streamFullName = std::wstring(segName) + s.streamName;
+                                    wchar_t* sBuf = localArena.copyWideString(streamFullName.c_str(), streamFullName.size());
+                                    FsNode* sNode = localArena.create<FsNode>();
                                     sNode->kind = EntryKind::RegularFile;
-                                    sNode->name = segName + s.streamName;
+                                    sNode->name = std::wstring_view(sBuf, streamFullName.size());
                                     sNode->logicalBytes = s.byteLength;
                                     sNode->allocatedBytes = vol.alignToCluster(s.byteLength);
                                     sNode->winAttrs = fd.dwFileAttributes;
@@ -358,17 +409,16 @@ public:
                                     sNode->accessedAt = fd.ftLastAccessTime;
                                     sNode->modifiedAt = fd.ftLastWriteTime;
                                     sNode->isAltStream = true;
-                                    dirNode->appendChild(std::move(sNode));
+                                    dirNode->appendChild(sNode);
                                     telemetry.altStreamsCount.fetch_add(1, std::memory_order_relaxed);
                                 }
                             }
 
-                            FsNode* rawDir = dirNode.get();
-                            discoveredNodes.push_back(std::move(dirNode));
+                            discoveredNodes.push_back(dirNode);
                             telemetry.dirsCount.fetch_add(1, std::memory_order_relaxed);
 
                             if (cfg.maxScanDepth < 0 || task.depth < cfg.maxScanDepth) {
-                                childTasks.push_back(DirTask{rawDir, std::move(childFullPath), task.depth + 1});
+                                childTasks.push_back(DirTask{dirNode, std::move(childFullPath), task.depth + 1});
                             }
                         } else {
                             int64_t logSz = (static_cast<int64_t>(fd.nFileSizeHigh) << 32) | static_cast<int64_t>(fd.nFileSizeLow);
@@ -376,7 +426,7 @@ public:
                                 ? computeAllocatedBytes(childFullPath, fd.dwFileAttributes, logSz, vol)
                                 : computeAllocatedFast(fd.dwFileAttributes, logSz, vol);
 
-                            auto fileNode = std::make_unique<FsNode>();
+                            FsNode* fileNode = localArena.create<FsNode>();
                             fileNode->kind = EntryKind::RegularFile;
                             fileNode->name = segName;
                             fileNode->logicalBytes = logSz;
@@ -385,6 +435,7 @@ public:
                             fileNode->createdAt = fd.ftCreationTime;
                             fileNode->accessedAt = fd.ftLastAccessTime;
                             fileNode->modifiedAt = fd.ftLastWriteTime;
+                            fileNode->parent = task.dirNode;
 
                             if (cfg.detectHardLinks && !childFullPath.empty()) {
                                 std::wstring longP = (childFullPath.rfind(L"\\\\?\\", 0) == 0) ? childFullPath : (L"\\\\?\\" + childFullPath);
@@ -418,9 +469,11 @@ public:
 
                             if (checkStreams) {
                                 for (const auto& s : NtfsStreamInspector::enumerateStreams(childFullPath, fd.dwFileAttributes)) {
-                                    auto sNode = std::make_unique<FsNode>();
+                                    std::wstring streamFullName = std::wstring(segName) + s.streamName;
+                                    wchar_t* sBuf = localArena.copyWideString(streamFullName.c_str(), streamFullName.size());
+                                    FsNode* sNode = localArena.create<FsNode>();
                                     sNode->kind = EntryKind::RegularFile;
-                                    sNode->name = segName + s.streamName;
+                                    sNode->name = std::wstring_view(sBuf, streamFullName.size());
                                     sNode->logicalBytes = s.byteLength;
                                     sNode->allocatedBytes = vol.alignToCluster(s.byteLength);
                                     sNode->winAttrs = fd.dwFileAttributes;
@@ -428,12 +481,13 @@ public:
                                     sNode->accessedAt = fd.ftLastAccessTime;
                                     sNode->modifiedAt = fd.ftLastWriteTime;
                                     sNode->isAltStream = true;
-                                    discoveredNodes.push_back(std::move(sNode));
+                                    sNode->parent = task.dirNode;
+                                    discoveredNodes.push_back(sNode);
                                     telemetry.altStreamsCount.fetch_add(1, std::memory_order_relaxed);
                                 }
                             }
 
-                            discoveredNodes.push_back(std::move(fileNode));
+                            discoveredNodes.push_back(fileNode);
                             telemetry.filesCount.fetch_add(1, std::memory_order_relaxed);
                             telemetry.logicalTotal.fetch_add(logSz, std::memory_order_relaxed);
                             telemetry.allocatedTotal.fetch_add(allocSz, std::memory_order_relaxed);
@@ -442,13 +496,15 @@ public:
                     FindClose(hFind);
                 }
 
-                for (auto& child : discoveredNodes) {
-                    task.dirNode->appendChild(std::move(child));
+                if (!discoveredNodes.empty()) {
+                    FsNode** ptrArray = localArena.allocNodePointers(discoveredNodes.size());
+                    std::memcpy(ptrArray, discoveredNodes.data(), discoveredNodes.size() * sizeof(FsNode*));
+                    task.dirNode->children.assignFromArena(ptrArray, static_cast<uint32_t>(discoveredNodes.size()));
                 }
 
-                // Hybrid work distribution: keep up to 2 tasks in localTasks (LIFO), push excess to global queue
+                // Hybrid work distribution: keep up to 16 tasks in localTasks (LIFO), push excess to global queue
                 if (!childTasks.empty()) {
-                    size_t keep = (std::min)(size_t(2), childTasks.size());
+                    size_t keep = (std::min)(size_t(16), childTasks.size());
                     for (size_t k = 0; k < keep; ++k) {
                         localTasks.push_back(std::move(childTasks.back()));
                         childTasks.pop_back();
@@ -456,19 +512,17 @@ public:
                 }
 
                 if (!childTasks.empty()) {
-                    std::unique_lock<std::mutex> lk(mtx);
-                    for (auto& ct : childTasks) {
-                        taskQueue.push(std::move(ct));
+                    size_t nPushed = childTasks.size();
+                    {
+                        std::lock_guard<std::mutex> lk(mtx);
+                        for (auto& ct : childTasks) {
+                            taskQueue.push(std::move(ct));
+                        }
                     }
-                    cv.notify_all();
-                }
-
-                if (localTasks.empty()) {
-                    std::unique_lock<std::mutex> lk(mtx);
-                    --busyWorkers;
-                    if (taskQueue.empty() && busyWorkers == 0) {
-                        finished = true;
+                    if (nPushed >= 8 && busyWorkers < nThreads) {
                         cv.notify_all();
+                    } else {
+                        cv.notify_one();
                     }
                 }
             }
@@ -491,7 +545,7 @@ public:
             std::fflush(stderr);
         }
 
-        root->aggregateBottomUp();
+        root->aggregateParallel(nThreads);
         return root;
     }
 };

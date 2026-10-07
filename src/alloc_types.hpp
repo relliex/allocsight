@@ -16,12 +16,15 @@
 #include <cstring>
 #include <cmath>
 #include <string>
+#include <string_view>
 #include <vector>
 #include <memory>
 #include <algorithm>
 #include <sstream>
 #include <iomanip>
 #include <map>
+#include <thread>
+#include <atomic>
 
 namespace allocsight {
 
@@ -31,21 +34,21 @@ enum class EntryKind : uint8_t {
     RegularFile = 3
 };
 
-inline std::string wideToUtf8(const std::wstring& wstr) {
+inline std::string wideToUtf8(std::wstring_view wstr) {
     if (wstr.empty()) return {};
-    int len = WideCharToMultiByte(CP_UTF8, 0, wstr.data(), (int)wstr.size(), nullptr, 0, nullptr, nullptr);
+    int len = WideCharToMultiByte(CP_UTF8, 0, wstr.data(), static_cast<int>(wstr.size()), nullptr, 0, nullptr, nullptr);
     if (len <= 0) return {};
     std::string out(len, '\0');
-    WideCharToMultiByte(CP_UTF8, 0, wstr.data(), (int)wstr.size(), out.data(), len, nullptr, nullptr);
+    WideCharToMultiByte(CP_UTF8, 0, wstr.data(), static_cast<int>(wstr.size()), out.data(), len, nullptr, nullptr);
     return out;
 }
 
-inline std::wstring utf8ToWide(const std::string& str) {
+inline std::wstring utf8ToWide(std::string_view str) {
     if (str.empty()) return {};
-    int len = MultiByteToWideChar(CP_UTF8, 0, str.data(), (int)str.size(), nullptr, 0);
+    int len = MultiByteToWideChar(CP_UTF8, 0, str.data(), static_cast<int>(str.size()), nullptr, 0);
     if (len <= 0) return {};
     std::wstring out(len, L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, str.data(), (int)str.size(), out.data(), len);
+    MultiByteToWideChar(CP_UTF8, 0, str.data(), static_cast<int>(str.size()), out.data(), len);
     return out;
 }
 
@@ -56,11 +59,12 @@ inline std::string asciiLower(std::string s) {
     return s;
 }
 
-inline std::wstring wideLower(std::wstring s) {
-    for (wchar_t& c : s) {
+inline std::wstring wideLower(std::wstring_view s) {
+    std::wstring out(s);
+    for (wchar_t& c : out) {
         if (c >= L'A' && c <= L'Z') c = static_cast<wchar_t>(c - L'A' + L'a');
     }
-    return s;
+    return out;
 }
 
 inline std::string trimWhitespace(const std::string& s) {
@@ -96,7 +100,7 @@ inline std::string escapeJson(const std::string& s) {
 }
 
 // Convert a Windows file path into a clickable file:/// URI with percent-encoded special chars
-inline std::string pathToFileUri(const std::wstring& winPath) {
+inline std::string pathToFileUri(std::wstring_view winPath) {
     std::string utf8 = wideToUtf8(winPath);
     std::string uri = "file:///";
     uri.reserve(utf8.size() + 16);
@@ -181,39 +185,250 @@ struct VolumeMetrics {
 
     int64_t alignToCluster(int64_t rawBytes) const {
         if (clusterBytes <= 0 || rawBytes <= 0) return 0;
+        if ((clusterBytes & (clusterBytes - 1)) == 0) {
+            return (rawBytes + clusterBytes - 1) & ~(clusterBytes - 1);
+        }
         int64_t rem = rawBytes % clusterBytes;
         return (rem == 0) ? rawBytes : (rawBytes + (clusterBytes - rem));
     }
 };
 
+inline std::wstring ensureLongPathPrefix(const std::wstring& p) {
+    if (p.rfind(L"\\\\?\\", 0) == 0) return p;
+    return L"\\\\?\\" + p;
+}
+
+struct FsNode;
+
+class NodeArena {
+public:
+    struct Chunk {
+        Chunk* next = nullptr;
+        size_t capacity = 0;
+        size_t used = 0;
+        char* data() { return reinterpret_cast<char*>(this + 1); }
+    };
+
+    Chunk* head = nullptr;
+    Chunk* current = nullptr;
+    size_t totalBytes = 0;
+
+    NodeArena() = default;
+    ~NodeArena() { reset(); }
+
+    NodeArena(const NodeArena&) = delete;
+    NodeArena& operator=(const NodeArena&) = delete;
+
+    NodeArena(NodeArena&& other) noexcept
+        : head(other.head), current(other.current), totalBytes(other.totalBytes) {
+        other.head = nullptr;
+        other.current = nullptr;
+        other.totalBytes = 0;
+    }
+
+    NodeArena& operator=(NodeArena&& other) noexcept {
+        if (this != &other) {
+            reset();
+            head = other.head;
+            current = other.current;
+            totalBytes = other.totalBytes;
+            other.head = nullptr;
+            other.current = nullptr;
+            other.totalBytes = 0;
+        }
+        return *this;
+    }
+
+    void reset() {
+        Chunk* c = head;
+        while (c) {
+            Chunk* nxt = c->next;
+            ::operator delete(c);
+            c = nxt;
+        }
+        head = nullptr;
+        current = nullptr;
+        totalBytes = 0;
+    }
+
+    void mergeFrom(NodeArena&& other) {
+        if (!other.head) return;
+        if (!head) {
+            head = other.head;
+            current = other.current;
+            totalBytes = other.totalBytes;
+        } else {
+            current->next = other.head;
+            current = other.current;
+            totalBytes += other.totalBytes;
+        }
+        other.head = nullptr;
+        other.current = nullptr;
+        other.totalBytes = 0;
+    }
+
+    void* allocate(size_t bytes, size_t alignment = 8) {
+        if (!current) {
+            size_t cap = (std::max)(size_t(1024 * 1024), bytes + alignment);
+            void* raw = ::operator new(sizeof(Chunk) + cap);
+            Chunk* c = new (raw) Chunk();
+            c->capacity = cap;
+            head = c;
+            current = c;
+            totalBytes += (sizeof(Chunk) + cap);
+        }
+        size_t aligned = (current->used + alignment - 1) & ~(alignment - 1);
+        if (aligned + bytes > current->capacity) {
+            size_t cap = (std::max)(size_t(1024 * 1024), bytes + alignment);
+            void* raw = ::operator new(sizeof(Chunk) + cap);
+            Chunk* newChunk = new (raw) Chunk();
+            newChunk->capacity = cap;
+            current->next = newChunk;
+            current = newChunk;
+            totalBytes += (sizeof(Chunk) + cap);
+            aligned = 0;
+        }
+        void* ptr = current->data() + aligned;
+        current->used = aligned + bytes;
+        return ptr;
+    }
+
+    template <typename T, typename... Args>
+    T* create(Args&&... args) {
+        void* mem = allocate(sizeof(T), alignof(T));
+        return new (mem) T(std::forward<Args>(args)...);
+    }
+
+    wchar_t* copyWideString(const wchar_t* src, size_t len) {
+        size_t bytes = (len + 1) * sizeof(wchar_t);
+        void* mem = allocate(bytes, alignof(wchar_t));
+        wchar_t* dst = static_cast<wchar_t*>(mem);
+        std::memcpy(dst, src, len * sizeof(wchar_t));
+        dst[len] = L'\0';
+        return dst;
+    }
+
+    FsNode** allocNodePointers(size_t count) {
+        if (count == 0) return nullptr;
+        size_t bytes = count * sizeof(FsNode*);
+        void* mem = allocate(bytes, alignof(FsNode*));
+        return static_cast<FsNode**>(mem);
+    }
+};
+
+class NodeChildren {
+private:
+    FsNode** data_ = nullptr;
+    uint32_t size_ = 0;
+    uint32_t capacity_ = 0;
+    bool isHeap_ = false;
+
+public:
+    NodeChildren() = default;
+
+    ~NodeChildren() {
+        if (isHeap_ && data_) {
+            delete[] data_;
+        }
+    }
+
+    NodeChildren(const NodeChildren&) = delete;
+    NodeChildren& operator=(const NodeChildren&) = delete;
+
+    NodeChildren(NodeChildren&& other) noexcept
+        : data_(other.data_), size_(other.size_), capacity_(other.capacity_), isHeap_(other.isHeap_) {
+        other.data_ = nullptr;
+        other.size_ = 0;
+        other.capacity_ = 0;
+        other.isHeap_ = false;
+    }
+
+    NodeChildren& operator=(NodeChildren&& other) noexcept {
+        if (this != &other) {
+            if (isHeap_ && data_) delete[] data_;
+            data_ = other.data_;
+            size_ = other.size_;
+            capacity_ = other.capacity_;
+            isHeap_ = other.isHeap_;
+            other.data_ = nullptr;
+            other.size_ = 0;
+            other.capacity_ = 0;
+            other.isHeap_ = false;
+        }
+        return *this;
+    }
+
+    FsNode** begin() { return data_; }
+    FsNode** end() { return data_ + size_; }
+    const FsNode* const* begin() const { return const_cast<const FsNode* const*>(data_); }
+    const FsNode* const* end() const { return const_cast<const FsNode* const*>(data_ + size_); }
+
+    size_t size() const { return size_; }
+    bool empty() const { return size_ == 0; }
+    FsNode* operator[](size_t i) const { return data_[i]; }
+
+    void assignFromArena(FsNode** ptrs, uint32_t count) {
+        if (isHeap_ && data_) delete[] data_;
+        data_ = ptrs;
+        size_ = count;
+        capacity_ = count;
+        isHeap_ = false;
+    }
+
+    void reserve(size_t newCap) {
+        if (newCap <= capacity_) return;
+        FsNode** newData = new FsNode*[newCap];
+        if (size_ > 0 && data_) {
+            std::memcpy(newData, data_, size_ * sizeof(FsNode*));
+        }
+        if (isHeap_ && data_) delete[] data_;
+        data_ = newData;
+        capacity_ = static_cast<uint32_t>(newCap);
+        isHeap_ = true;
+    }
+
+    void push_back(FsNode* child) {
+        if (size_ >= capacity_) {
+            size_t nextCap = (capacity_ == 0) ? 4 : (capacity_ * 2);
+            reserve(nextCap);
+        }
+        data_[size_++] = child;
+    }
+};
+
 struct FsNode {
     EntryKind kind = EntryKind::Directory;
-    std::wstring name;
+    bool isAltStream       = false;
+    bool isHardLink        = false;
+    uint32_t winAttrs      = 0;
+    std::wstring_view name;
     int64_t logicalBytes   = 0;
     int64_t allocatedBytes = 0;
-    uint32_t winAttrs      = 0;
     FILETIME createdAt{};
     FILETIME accessedAt{};
     FILETIME modifiedAt{};
-    bool isAltStream       = false;
-    bool isHardLink        = false;
 
     FsNode* parent = nullptr;
-    std::vector<std::unique_ptr<FsNode>> children;
+    NodeChildren children;
 
     int64_t volumeTotalBytes = 0;
     int64_t volumeFreeBytes  = 0;
+
+    std::unique_ptr<NodeArena> arena;
 
     bool isVolume() const { return kind == EntryKind::Volume; }
     bool isDirectory() const { return kind == EntryKind::Directory; }
     bool isFile() const { return kind == EntryKind::RegularFile; }
     bool isContainer() const { return kind == EntryKind::Volume || kind == EntryKind::Directory; }
 
-    FsNode* appendChild(std::unique_ptr<FsNode> child) {
+    void reserveChildren(size_t n) {
+        children.reserve(n);
+    }
+
+    FsNode* appendChild(FsNode* child) {
         child->parent = this;
-        FsNode* ptr = child.get();
-        children.push_back(std::move(child));
-        return ptr;
+        children.push_back(child);
+        return child;
     }
 
     std::wstring fullPath() const {
@@ -224,11 +439,11 @@ struct FsNode {
         std::reverse(chain.begin(), chain.end());
         std::wstring res;
         for (size_t i = 0; i < chain.size(); ++i) {
-            const std::wstring& seg = chain[i]->name;
+            std::wstring_view seg = chain[i]->name;
             if (i > 0 && !res.empty() && res.back() != L'\\' && !seg.empty() && seg.front() != L':') {
                 res += L'\\';
             }
-            res += seg;
+            res.append(seg.data(), seg.size());
         }
         return res;
     }
@@ -259,14 +474,47 @@ struct FsNode {
         }
     }
 
+    void aggregateParallel(int threadCount = 0) {
+        if (!isContainer() || children.empty()) return;
+        if (threadCount <= 0) threadCount = static_cast<int>(std::thread::hardware_concurrency());
+        if (threadCount > 1 && children.size() >= 2) {
+            int nThreads = (std::min)(threadCount, static_cast<int>(children.size()));
+            std::vector<std::thread> workers;
+            workers.reserve(nThreads);
+            std::atomic<size_t> nextIdx{0};
+            for (int t = 0; t < nThreads; ++t) {
+                workers.emplace_back([this, &nextIdx]() {
+                    while (true) {
+                        size_t idx = nextIdx.fetch_add(1, std::memory_order_relaxed);
+                        if (idx >= children.size()) break;
+                        children[idx]->aggregateBottomUp();
+                    }
+                });
+            }
+            for (auto& w : workers) {
+                w.join();
+            }
+            int64_t logTotal = 0;
+            int64_t allocTotal = 0;
+            for (auto& c : children) {
+                logTotal += c->logicalBytes;
+                if (!c->isHardLink) {
+                    allocTotal += c->allocatedBytes;
+                }
+            }
+            logicalBytes = logTotal;
+            allocatedBytes = allocTotal;
+        } else {
+            aggregateBottomUp();
+        }
+    }
+
     void countSubtree(uint64_t& outFiles, uint64_t& outDirs) const {
         for (const auto& c : children) {
             if (c->isFile()) {
                 ++outFiles;
-            } else if (c->isDirectory()) {
+            } else if (c->isDirectory() || c->isVolume()) {
                 ++outDirs;
-                c->countSubtree(outFiles, outDirs);
-            } else if (c->isVolume()) {
                 c->countSubtree(outFiles, outDirs);
             }
         }

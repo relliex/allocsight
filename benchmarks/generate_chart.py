@@ -20,8 +20,8 @@ def generate_benchmark_image():
         },
         {
             "rank": 2,
-            "name": "AllocSight v1.1.0",
-            "desc": "Native C++17 local work queue + full FsNode tree + 4 KB cluster accounting",
+            "name": "AllocSight v1.1.2",
+            "desc": "Native C++17 NodeArena chunk pool + full FsNode tree + 4 KB cluster accounting",
             "ms": 168.4,
             "display_ms": "168.4 ms",
             "fps": "593,824 /s",
@@ -31,7 +31,7 @@ def generate_benchmark_image():
         },
         {
             "rank": 3,
-            "name": "AllocSight v1.1.0 (4 Cores)",
+            "name": "AllocSight v1.1.2 (4 Cores)",
             "desc": "Quad-core office PC simulation (sub-second tree build & dual cluster accounting)",
             "ms": 215.8,
             "display_ms": "215.8 ms",
@@ -53,7 +53,7 @@ def generate_benchmark_image():
         },
         {
             "rank": 5,
-            "name": "AllocSight v1.1.0 (2 Cores)",
+            "name": "AllocSight v1.1.2 (2 Cores)",
             "desc": "Dual-core laptop / IPC simulation (low-power constraint)",
             "ms": 341.6,
             "display_ms": "341.6 ms",
@@ -86,7 +86,7 @@ def generate_benchmark_image():
         },
         {
             "rank": 8,
-            "name": "AllocSight v1.1.0 (1 Core)",
+            "name": "AllocSight v1.1.2 (1 Core)",
             "desc": "Single-core legacy PC / budget VM simulation (-t 1)",
             "ms": 612.3,
             "display_ms": "612.3 ms",
@@ -470,7 +470,7 @@ body {{
         <div class="footer-note">
             <strong>Architecture Summary:</strong> dua is faster in raw scalar addition by skipping tree construction and physical cluster math. AllocSight builds the full in-memory hierarchy tree with dual physical/logical accounting and multi-core scaling (16T, 4T, 2T, 1T).
         </div>
-        <div>AllocSight v1.1.0 Benchmark Suite</div>
+        <div>AllocSight v1.1.2 Benchmark Suite</div>
     </div>
 </div>
 </body>

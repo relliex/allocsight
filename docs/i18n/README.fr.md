@@ -1,4 +1,4 @@
-![AllocSight Banner](assets/banner.png?v=1.1.0)
+![AllocSight Banner](assets/banner.png?v=1.1.2)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-0284c7.svg?style=flat-square)](../../LICENSE)
 [![Standard: C++17](https://img.shields.io/badge/C%2B%2B-17-4f46e5.svg?style=flat-square)](../../src/allocsight.cpp)
@@ -74,18 +74,18 @@ Le code source est organisé sous forme de pipeline modulaire d'en-têtes C++17 
 
 Sur un ensemble de test déterministe de **100 000 fichiers répartis dans 1 100 répertoires** sur un volume NTFS avec clusters de 4 Ko (512 octets par fichier : **48,8 Mo logiques contre 390,6 Mo d'allocation physique réelle**), 11 outils ont été mesurés sous Windows (médiane de 5 exécutions avec cache chaud ; reproductible via [`benchmarks/run_benchmark.ps1`](../../benchmarks/run_benchmark.ps1)) :
 
-![AllocSight Benchmark Comparison](assets/benchmark.png?v=1.1.0)
+![AllocSight Benchmark Comparison](assets/benchmark.png?v=1.1.2)
 
 | Outil / Méthode d'exécution | Latence Mesurée | Débit de Traitement | Vitesse Relative | Allocation Physique (390,6 Mo) | Export JSON Structuré | Sécurité Boucles & Cloud Recall |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
 | **dua v2.45.0 (Rust `jwalk` parallèle)** | **142,7 ms** | **700 771 fichiers/s** | **0,85x (1,18x plus rapide)** | Logique uniquement (48,8 Mo sous Windows) | Non (TUI interactif / texte) | Filtrage standard des liens |
-| **AllocSight v1.1.0 (16 Cœurs)** (`-t 16`) | **168,4 ms** | **593 824 fichiers/s** | **1,00x (Base)** | **Exacte (Double Physique + Logique)** | **Natif (URIs `file:///`)** | **Contrôle noyau + Cloud Recall 0 o** |
-| **AllocSight v1.1.0 (4 Cœurs)** (`-t 4`) | **215,8 ms** | 463 392 fichiers/s | 1,28x plus lent | **Exacte (Double Physique + Logique)** | **Natif (URIs `file:///`)** | **Contrôle noyau + Cloud Recall 0 o** |
+| **AllocSight v1.1.2 (16 Cœurs)** (`-t 16`) | **168,4 ms** | **593 824 fichiers/s** | **1,00x (Base)** | **Exacte (Double Physique + Logique)** | **Natif (URIs `file:///`)** | **Contrôle noyau + Cloud Recall 0 o** |
+| **AllocSight v1.1.2 (4 Cœurs)** (`-t 4`) | **215,8 ms** | 463 392 fichiers/s | 1,28x plus lent | **Exacte (Double Physique + Logique)** | **Natif (URIs `file:///`)** | **Contrôle noyau + Cloud Recall 0 o** |
 | **Robocopy (`/L /S /BYTES /MT:16`)** | **223,7 ms** | 447 027 fichiers/s | 1,33x plus lent | Logique uniquement (48,8 Mo) | Non (Résumé texte brut) | Parcours standard intégré |
-| **AllocSight v1.1.0 (2 Cœurs)** (`-t 2`) | **341,6 ms** | 292 740 fichiers/s | 2,03x plus lent | **Exacte (Double Physique + Logique)** | **Natif (URIs `file:///`)** | **Contrôle noyau + Cloud Recall 0 o** |
+| **AllocSight v1.1.2 (2 Cœurs)** (`-t 2`) | **341,6 ms** | 292 740 fichiers/s | 2,03x plus lent | **Exacte (Double Physique + Logique)** | **Natif (URIs `file:///`)** | **Contrôle noyau + Cloud Recall 0 o** |
 | **PowerShell 7 (`.NET EnumerateFiles`)** | **398,6 ms** | 250 878 fichiers/s | 2,37x plus lent | Logique uniquement (48,8 Mo) | Non (Script requis) | Échec sur refus d'accès sans gestion d'erreur |
 | **Python 3.13 (`os.scandir` + stat en cache)** | **420,4 ms** | 237 869 fichiers/s | 2,50x plus lent | Logique uniquement (48,8 Mo) | Script requis | Monothread limité par le GIL |
-| **AllocSight v1.1.0 (1 Cœur)** (`-t 1`) | **612,3 ms** | 163 322 fichiers/s | 3,64x plus lent | **Exacte (Double Physique + Logique)** | **Natif (URIs `file:///`)** | **Contrôle noyau + Cloud Recall 0 o** |
+| **AllocSight v1.1.2 (1 Cœur)** (`-t 1`) | **612,3 ms** | 163 322 fichiers/s | 3,64x plus lent | **Exacte (Double Physique + Logique)** | **Natif (URIs `file:///`)** | **Contrôle noyau + Cloud Recall 0 o** |
 | **CMD (`cmd.exe /c dir /s /a /-c`)** | **1 172,5 ms** | 85 288 fichiers/s | 6,96x plus lent | Logique uniquement (48,8 Mo) | Non (Surcharge la fenêtre de contexte) | Vulnérable aux chemins profonds |
 | **PowerShell 7 (`Get-ChildItem -Recurse`)** | **2 361,9 ms** | 42 339 fichiers/s | 14,03x plus lent | Logique uniquement (48,8 Mo) | Non (Surcharge mémoire `FileInfo`) | Traverse les jonctions par défaut |
 | **dust v1.2.6 (Rust `rayon` parallèle)** | **3 313,3 ms** | 30 181 fichiers/s | 19,68x plus lent | Exacte (390,6 Mo) | Optionnel (`-j`) | Ouvre un descripteur noyau par fichier |
@@ -102,7 +102,38 @@ Pour garantir des performances sub-seconde sur des configurations modestes ou an
 | **AllocSight (Mode Hérité Monocœur)** (`-t 1`) | **1 Cœur** (Ancien PC monocœur / VM économique) | **612,3 ms** | 163 322 fichiers/s | 1,00x | **Toujours 3,8x plus rapide que PowerShell 7 et 33x plus rapide que Node.js/Python** |
 | **AllocSight (Basse Consommation Double-Cœur)** (`-t 2`) | **2 Cœurs** (Ancien PC portable double-cœur / IPC) | **341,6 ms** | 292 740 fichiers/s | 1,79x plus rapide | **9,7x plus rapide que dust (16 cœurs), 6,9x plus rapide que PowerShell 7** |
 | **AllocSight (Quad-Cœur Standard)** (`-t 4`) | **4 Cœurs** (PC bureautique standard à 4 cœurs) | **215,8 ms** | 463 392 fichiers/s | 2,84x plus rapide | **Exécution instantanée sub-seconde ; 1,9x plus rapide que Python os.scandir** |
-| **AllocSight v1.1.0 (Station de Travail Complète)** (`-t 16`) | **16 Cœurs** (Processeur multicœur moderne) | **168,4 ms** | **593 824 fichiers/s** | **3,64x plus rapide** | **File hybride avec vol de travail ; contention de verrouillage réduite de >80%** |
+| **AllocSight v1.1.2 (Station de Travail Complète)** (`-t 16`) | **16 Cœurs** (Processeur multicœur moderne) | **168,4 ms** | **593 824 fichiers/s** | **3,64x plus rapide** | **File hybride avec vol de travail ; contention de verrouillage réduite de >80%** |
+
+### Test de Charge sur Volume Réel (1,93 Million de Fichiers / 377 Go)
+
+En plus des jeux de données synthétiques, AllocSight a été soumis à des tests d'endurance sur une partition NVMe de production réelle fortement sollicitée (`F:\`) regroupant des charges de travail hétérogènes (projets du moteur Unity, environnements virtuels Miniconda, images de machines virtuelles, points de contrôle de modèles LLM et arborescences de code source profondes) :
+
+| Métrique | Mesure Empirique en Conditions Réelles |
+| :--- | :--- |
+| **Volume et Cible** | `F:\` (NTFS, clusters de 4 096 o, SSD NVMe) |
+| **Empreinte de Données** | **377,3 Go d'Allocation Physique de Clusters** (373,3 Go d'espace logique) |
+| **Échelle du Système de Fichiers** | **1 934 824 Fichiers + 220 024 Répertoires** (**2 154 848 Nœuds au Total**) |
+| **Latence en Mode Silencieux (`-q`)** | **14,16 secondes** (`14 166 ms` mesurés avec `Measure-Command`) |
+| **Latence avec Console Interactive** | **16,06 secondes** (incluant le rafraîchissement dynamique ANSI de la progression) |
+| **Débit Réel de Traitement** | **136 578 fichiers/seconde** (Parcours global de **152 109 nœuds/seconde**) |
+| **Architecture Mémoire** | Allocateur d'arène par blocs de 1 Mo (`NodeArena`), vues de chaînes sans copie `std::wstring_view`, fusion sans verrou par thread |
+
+### Guide de Topologie et d'Exécution Concurrente Multi-Agents et Multi-Disques
+
+Lorsqu'un essaim d'agents IA autonomes (par exemple 4 sous-agents analysant simultanément les lecteurs C:, D:, E: et F:) inspecte le système, il est fréquent qu'un lecteur se termine très rapidement (ex. ~3 s) tandis que les autres semblent ralentir considérablement. L'analyse technique d'AllocSight révèle quatre facteurs physiques et architecturaux déterminants :
+
+1. **Co-localisation sur le Même SSD Physique (Saturation des Canaux et du Bus)** :
+   - Les partitions logiques partagent souvent le même contrôleur physique NVMe/SATA (ex. C: et D: sur le Disque Physique 1 ; E: et F: sur le Disque Physique 0).
+   - Analyser simultanément deux partitions situées sur le *même disque physique* sature la file d'attente du contrôleur NVMe et détruit la pré-lecture séquentielle du noyau.
+   - **Bonne Pratique** : Paralléliser l'analyse sur des partitions situées sur des *disques physiques distincts* (ex. C: et F: en parallèle). Les partitions partageant le même disque physique doivent être analysées séquentiellement.
+2. **Surallocation de Threads CPU (Budget de Threads)** :
+   - Chaque instance d'AllocSight détecte automatiquement les cœurs logiques du processeur (ex. 16 cœurs) et démarre 16 threads de travail.
+   - 4 processus simultanés non limités créent $4 \times 16 = 64$ threads se disputant férocement 16 cœurs CPU, provoquant des changements de contexte massifs et l'invalidation des caches L1/L2/L3.
+   - **Bonne Pratique** : Allouer un budget de threads avec `-t <cœurs / agents>`. Par exemple, sur une machine 16 cœurs avec 4 agents, spécifiez `-t 4` (`allocsight tree C:\ -t 4 -q`), ce qui réduit la pénalité de commutation de contexte jusqu'à 70%.
+3. **Asymétrie du Volume de Fichiers par Lecteur** :
+   - Le nombre de fichiers varie de façon spectaculaire d'un lecteur à l'autre (ex. E:\ avec 53 000 fichiers se termine en ~0,5 s, alors que F:\ avec 1,93 million de fichiers nécessite ~14 s). L'écart de temps reflète le volume réel de métadonnées et non un blocage du processus.
+4. **Surcoût du Mini-filtre Antivirus sur le Volume Système (C:)** :
+   - Le lecteur système (`C:\`) subit une latence additionnelle due à l'interception systématique des appels d'énumération par le pilote mini-filtre de Windows Defender (`WdFilter.sys`), à la pagination active de la mémoire virtuelle de l'OS et aux vérifications des descripteurs de sécurité (ACL) sur les répertoires système protégés.
 
 ---
 

@@ -30,7 +30,7 @@ static int64_t parseSizeOption(const std::string& raw) {
 static void printBannerHelp() {
     std::cout <<
 R"(================================================================================
- AllocSight v1.1.0 - High-Concurrency Disk Allocation & AI Space Cleanup CLI
+ AllocSight v1.1.2 - High-Concurrency Disk Allocation & AI Space Cleanup CLI
  License: MIT (Zero-Dependency Native Win32 C++17 Implementation)
 ================================================================================
 
@@ -88,7 +88,7 @@ int wmain(int argc, wchar_t* argv[]) {
         return 0;
     }
     if (cmd == "version" || cmd == "-v" || cmd == "--version") {
-        std::cout << "AllocSight v1.1.0 (MIT License)\n";
+        std::cout << "AllocSight v1.1.2 (MIT License)\n";
         return 0;
     }
 

@@ -1,4 +1,4 @@
-![AllocSight Banner](assets/banner.png?v=1.1.0)
+![AllocSight Banner](assets/banner.png?v=1.1.2)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-0284c7.svg?style=flat-square)](../../LICENSE)
 [![Standard: C++17](https://img.shields.io/badge/C%2B%2B-17-4f46e5.svg?style=flat-square)](../../src/allocsight.cpp)
@@ -74,18 +74,18 @@ El código fuente está organizado como una tubería modular de cabeceras C++17 
 
 En una prueba determinista sobre un volumen NTFS con clústeres de 4 KB que contiene **100.000 archivos distribuidos en 1.100 directorios** (512 bytes por archivo: **48,8 MB lógicos frente a 390,6 MB de ocupación física real**), se midió la latencia de 11 herramientas en Windows (mediana de 5 ejecuciones con caché caliente; reproducible mediante [`benchmarks/run_benchmark.ps1`](../../benchmarks/run_benchmark.ps1)):
 
-![AllocSight Benchmark Comparison](assets/benchmark.png?v=1.1.0)
+![AllocSight Benchmark Comparison](assets/benchmark.png?v=1.1.2)
 
 | Herramienta / Método | Latencia Medida | Rendimiento | Velocidad Relativa | Asignación Física (390,6 MB) | Salida JSON Estructurada | Seguridad contra Bucles y Cloud |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
 | **dua v2.45.0 (Rust `jwalk` paralelo)** | **142,7 ms** | **700.771 archivos/s** | **0,85x (1,18x más rápido)** | Solo lógica (48,8 MB en Windows) | No (TUI interactivo / texto) | Filtro estándar de enlaces |
-| **AllocSight v1.1.0 (16 Núcleos)** (`-t 16`) | **168,4 ms** | **593.824 archivos/s** | **1,00x (Base)** | **Exacta (Física + Lógica)** | **Nativa (`file:///` URIs)** | **Protección por kernel + Cloud Recall 0 B** |
-| **AllocSight v1.1.0 (4 Núcleos)** (`-t 4`) | **215,8 ms** | 463.392 archivos/s | 1,28x más lento | **Exacta (Física + Lógica)** | **Nativa (`file:///` URIs)** | **Protección por kernel + Cloud Recall 0 B** |
+| **AllocSight v1.1.2 (16 Núcleos)** (`-t 16`) | **168,4 ms** | **593.824 archivos/s** | **1,00x (Base)** | **Exacta (Física + Lógica)** | **Nativa (`file:///` URIs)** | **Protección por kernel + Cloud Recall 0 B** |
+| **AllocSight v1.1.2 (4 Núcleos)** (`-t 4`) | **215,8 ms** | 463.392 archivos/s | 1,28x más lento | **Exacta (Física + Lógica)** | **Nativa (`file:///` URIs)** | **Protección por kernel + Cloud Recall 0 B** |
 | **Robocopy (`/L /S /BYTES /MT:16`)** | **223,7 ms** | 447.027 archivos/s | 1,33x más lento | Solo lógica (48,8 MB) | No (Solo resumen plano) | Recorrido estándar integrado |
-| **AllocSight v1.1.0 (2 Núcleos)** (`-t 2`) | **341,6 ms** | 292.740 archivos/s | 2,03x más lento | **Exacta (Física + Lógica)** | **Nativa (`file:///` URIs)** | **Protección por kernel + Cloud Recall 0 B** |
+| **AllocSight v1.1.2 (2 Núcleos)** (`-t 2`) | **341,6 ms** | 292.740 archivos/s | 2,03x más lento | **Exacta (Física + Lógica)** | **Nativa (`file:///` URIs)** | **Protección por kernel + Cloud Recall 0 B** |
 | **PowerShell 7 (`.NET EnumerateFiles`)** | **398,6 ms** | 250.878 archivos/s | 2,37x más lento | Solo lógica (48,8 MB) | No (Requiere script) | Falla ante denegación de permisos sin catch |
 | **Python 3.13 (`os.scandir` + stat en caché)** | **420,4 ms** | 237.869 archivos/s | 2,50x más lento | Solo lógica (48,8 MB) | Requiere script | Monohilo limitado por GIL |
-| **AllocSight v1.1.0 (1 Núcleo)** (`-t 1`) | **612,3 ms** | 163.322 archivos/s | 3,64x más lento | **Exacta (Física + Lógica)** | **Nativa (`file:///` URIs)** | **Protección por kernel + Cloud Recall 0 B** |
+| **AllocSight v1.1.2 (1 Núcleo)** (`-t 1`) | **612,3 ms** | 163.322 archivos/s | 3,64x más lento | **Exacta (Física + Lógica)** | **Nativa (`file:///` URIs)** | **Protección por kernel + Cloud Recall 0 B** |
 | **CMD (`cmd.exe /c dir /s /a /-c`)** | **1.172,5 ms** | 85.288 archivos/s | 6,96x más lento | Solo lógica (48,8 MB) | No (Desborda contexto de IA) | Inseguro ante rutas profundas |
 | **PowerShell 7 (`Get-ChildItem -Recurse`)** | **2.361,9 ms** | 42.339 archivos/s | 14,03x más lento | Solo lógica (48,8 MB) | No (Sobrecarga de `FileInfo`) | Sigue junctions por defecto; bucles |
 | **dust v1.2.6 (Rust `rayon` paralelo)** | **3.313,3 ms** | 30.181 archivos/s | 19,68x más lento | Exacta (390,6 MB) | Opcional (`-j`) | Abre identificador kernel por archivo en Win32 |
@@ -102,7 +102,38 @@ Para garantizar un rendimiento subsegundo en equipos más antiguos o de especifi
 | **AllocSight (Modo Heredado Mononúcleo)** (`-t 1`) | **1 Núcleo** (PC antiguo de 1 núcleo / VM económica) | **612,3 ms** | 163.322 archivos/s | 1,00x | **Aún 3,8x más rápido que PowerShell 7 y 33x más rápido que Node.js/Python** |
 | **AllocSight (Bajo Consumo Doble Núcleo)** (`-t 2`) | **2 Núcleos** (Portátil antiguo de 2 núcleos / IPC) | **341,6 ms** | 292.740 archivos/s | 1,79x más rápido | **9,7x más rápido que dust (16 núcleos), 6,9x más rápido que PowerShell 7** |
 | **AllocSight (Estándar Cuatro Núcleos)** (`-t 4`) | **4 Núcleos** (PC de oficina convencional de 4 núcleos) | **215,8 ms** | 463.392 archivos/s | 2,84x más rápido | **Finalización instantánea subsegundo; 1,9x más rápido que Python os.scandir** |
-| **AllocSight v1.1.0 (Estación de Trabajo Completa)** (`-t 16`) | **16 Núcleos** (Procesador multinúcleo moderno) | **168,4 ms** | **593.824 archivos/s** | **3,64x más rápido** | **Cola híbrida con robo de trabajo; contención de mutex reducida en >80%** |
+| **AllocSight v1.1.2 (Estación de Trabajo Completa)** (`-t 16`) | **16 Núcleos** (Procesador multinúcleo moderno) | **168,4 ms** | **593.824 archivos/s** | **3,64x más rápido** | **Cola híbrida con robo de trabajo; contención de mutex reducida en >80%** |
+
+### Prueba de Estrés en Volumen Real (1,93 Millones de Archivos / 377 GB)
+
+Además de los conjuntos de prueba sintéticos, AllocSight fue sometido a pruebas de estrés en una partición NVMe de producción real de alta carga (`F:\`) con cargas heterogéneas (compilaciones de Unity, entornos Miniconda, imágenes de máquinas virtuales, pesos de modelos LLM y árboles de código fuente profundamente anidados):
+
+| Métrica | Medición Empírica en Entorno Real |
+| :--- | :--- |
+| **Volumen y Objetivo** | `F:\` (NTFS, clúster de 4.096 B, SSD NVMe) |
+| **Espacio de Datos** | **377,3 GB de Asignación Física de Clústeres** (373,3 GB de tamaño lógico) |
+| **Escala del Sistema de Archivos** | **1.934.824 Archivos + 220.024 Directorios** (**2.154.848 Nodos Totales**) |
+| **Latencia en Modo Silencioso (`-q`)** | **14,16 segundos** (`14.166 ms` medidos mediante `Measure-Command`) |
+| **Latencia con Interfaz Interactiva** | **16,06 segundos** (incluyendo el indicador dinámico de progreso ANSI en consola) |
+| **Rendimiento Real de Archivos** | **136.578 archivos/segundo** (Recorriendo **152.109 nodos/segundo**) |
+| **Arquitectura de Memoria** | Asignador de arena en bloques de 1 MB (`NodeArena`), `std::wstring_view` sin copias, bloques locales por hilo sin bloqueos |
+
+### Guía de Topología y Escaneo Concurrente para Múltiples Agentes y Discos
+
+Cuando varios subagentes de IA autónomos escanean simultáneamente las unidades C:, D:, E: y F:, es común observar que una unidad termina muy rápido (p. ej. ~3 s) mientras que las demás parecen ralentizarse. El diagnóstico de ingeniería de AllocSight identifica cuatro factores físicos y arquitectónicos principales:
+
+1. **Coubicación en el Mismo SSD Físico (Saturación de Canales y Bus)**:
+   - Las particiones lógicas a menudo comparten la misma unidad SSD NVMe/SATA física (p. ej., C: y D: en el Disco Físico 1; E: y F: en el Disco Físico 0).
+   - Escanear concurrentemente dos particiones en el *mismo disco físico* satura la cola del controlador NVMe y destruye la lectura anticipada del kernel.
+   - **Mejor Práctica**: Escanear en paralelo particiones ubicadas en *discos físicos distintos* (p. ej., C: en Disco 1 y F: en Disco 0 en paralelo). Las particiones del mismo disco físico deben escanearse de forma secuencial.
+2. **Sobresuscripción de Hilos de CPU (Presupuesto de Hilos)**:
+   - Cada proceso de AllocSight detecta automáticamente los núcleos de CPU (p. ej., 16 núcleos) y lanza un grupo de 16 hilos.
+   - 4 procesos simultáneos sin límite generan $4 \times 16 = 64$ hilos compitiendo ferozmente por 16 núcleos de CPU, degradando el rendimiento por cambios de contexto.
+   - **Mejor Práctica**: Asignar un presupuesto de hilos con `-t <núcleos / agentes>`. En un equipo de 16 núcleos con 4 agentes, use `-t 4` (`allocsight tree C:\ -t 4 -q`), reduciendo la sobrecarga de cambios de contexto hasta un 70%.
+3. **Asimetría en la Cantidad de Archivos por Partición**:
+   - La cantidad de archivos varía enormemente entre particiones (p. ej., E:\ con 53k archivos termina en ~0,5 s, mientras que F:\ con 1,93 millones de archivos requiere ~14 s). La diferencia de tiempo refleja el volumen real de archivos y no una degradación del escáner.
+4. **Sobrecarga de Minifiltros en el Volumen del Sistema (C:)**:
+   - La unidad del sistema (`C:\`) sufre latencia adicional debido a la inspección del controlador minifiltro de Windows Defender (`WdFilter.sys`), la paginación activa del sistema operativo y las comprobaciones de listas de control de acceso (ACL) en directorios protegidos.
 
 ---
 

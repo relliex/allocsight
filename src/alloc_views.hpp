@@ -113,7 +113,7 @@ public:
         int64_t rootTotal = metricBytes(root, opts.useLogical);
         if (opts.jsonOutput) {
             out << "{\n";
-            emitNodeJson(root, 0, opts.maxDepth, opts.topLimit, opts.minBytes, opts.useLogical, rootTotal, 2, out);
+            emitNodeJson(root, 0, opts.maxDepth, opts.topLimit, opts.minBytes, opts.useLogical, rootTotal, 2, out, root->fullPath());
             out << "\n}\n";
             return;
         }
@@ -228,7 +228,7 @@ public:
                 eb.logicalBytes += n->logicalBytes;
                 return;
             }
-            for (const auto& c : n->children) self(self, c.get());
+            for (const auto& c : n->children) self(self, c);
         };
         traverse(traverse, root);
 
@@ -393,7 +393,7 @@ public:
 
                     if (c->allocatedBytes >= 2LL * 1024 * 1024 * 1024 &&
                         (fLow == "ext4.vhdx" || fLow.find("docker_data.vhdx") != std::string::npos || fLow.find("docker-desktop-data.vhdx") != std::string::npos)) {
-                        findings.push_back({"wsl_docker_vhdx", "REVIEW", "WSL2/Docker virtual disk (>= 2 GB); reclaimable via 'wsl --shutdown' + diskpart compact", c.get()});
+                        findings.push_back({"wsl_docker_vhdx", "REVIEW", "WSL2/Docker virtual disk (>= 2 GB); reclaimable via 'wsl --shutdown' + diskpart compact", c});
                         continue;
                     }
 
@@ -404,13 +404,13 @@ public:
                         QueryFilter::globMatch(fLow.c_str(), "*.old") ||
                         QueryFilter::globMatch(fLow.c_str(), "*.crdownload") ||
                         QueryFilter::globMatch(fLow.c_str(), "*.ushaderprecache")) {
-                        findings.push_back({"logs_and_temp_files", "SAFE", "Large log, crash dump, incomplete download, or shader cache file", c.get()});
+                        findings.push_back({"logs_and_temp_files", "SAFE", "Large log, crash dump, incomplete download, or shader cache file", c});
                         continue;
                     }
 
                     std::string stem = stripArchiveExt(fLow);
                     if (!stem.empty() && c->allocatedBytes >= 50LL * 1024 * 1024 && siblingDirNames.count(stem) > 0) {
-                        findings.push_back({"already_extracted_archive", "REVIEW", "Archive already extracted to sibling folder '" + stem + "'", c.get()});
+                        findings.push_back({"already_extracted_archive", "REVIEW", "Archive already extracted to sibling folder '" + stem + "'", c});
                         continue;
                     }
 
@@ -427,7 +427,7 @@ public:
                         QueryFilter::globMatch(fLow.c_str(), "*.pdb") ||
                         QueryFilter::globMatch(fLow.c_str(), "*setup*.exe") ||
                         QueryFilter::globMatch(fLow.c_str(), "*install*.exe"))) {
-                        findings.push_back({"large_archives_installers", "REVIEW", "Large archive, wheel package, debug symbol, or installer (>= 100 MB)", c.get()});
+                        findings.push_back({"large_archives_installers", "REVIEW", "Large archive, wheel package, debug symbol, or installer (>= 100 MB)", c});
                         continue;
                     }
 
@@ -435,11 +435,11 @@ public:
                         uint64_t modTicks = fileTimeToTicks(c->modifiedAt);
                         uint64_t ageDays = (nowTicks > modTicks && modTicks > 0) ? ((nowTicks - modTicks) / kDayTicks) : 0;
                         if (ageDays >= 180) {
-                            findings.push_back({"stale_large_files", "REVIEW", "Large file (>= 250 MB) unmodified for > 6 months", c.get()});
+                            findings.push_back({"stale_large_files", "REVIEW", "Large file (>= 250 MB) unmodified for > 6 months", c});
                         }
                     }
                 } else {
-                    self(self, c.get());
+                    self(self, c);
                 }
             }
         };
@@ -590,7 +590,7 @@ private:
             else if (!filesOnly && !dirsOnly) out.push_back(node);
         }
         for (const auto& c : node->children) {
-            gatherNodes(c.get(), out, filesOnly, dirsOnly, false);
+            gatherNodes(c, out, filesOnly, dirsOnly, false);
         }
     }
 
@@ -608,8 +608,8 @@ private:
         for (const auto& c : parent->children) {
             if (opts.filesOnly && !c->isFile() && !c->isContainer()) continue;
             if (opts.dirsOnly && !c->isContainer()) continue;
-            if (metricBytes(c.get(), opts.useLogical) < opts.minBytes) continue;
-            sorted.push_back(c.get());
+            if (metricBytes(c, opts.useLogical) < opts.minBytes) continue;
+            sorted.push_back(c);
         }
 
         std::sort(sorted.begin(), sorted.end(), [&](const FsNode* a, const FsNode* b) {
@@ -651,12 +651,13 @@ private:
         bool useLogical,
         int64_t rootTotal,
         int indent,
-        std::ostream& out
+        std::ostream& out,
+        const std::wstring& currentFullPath = L""
     ) {
         std::string pad(indent, ' ');
         int64_t sz = metricBytes(n, useLogical);
         double pct = (rootTotal > 0) ? (static_cast<double>(sz) * 100.0 / static_cast<double>(rootTotal)) : 0.0;
-        std::wstring fullP = n->fullPath();
+        std::wstring fullP = currentFullPath.empty() ? n->fullPath() : currentFullPath;
         out << pad << "\"name\": \"" << escapeJson(wideToUtf8(n->name)) << "\",\n"
             << pad << "\"path\": \"" << escapeJson(wideToUtf8(fullP)) << "\",\n"
             << pad << "\"fileUri\": \"" << escapeJson(pathToFileUri(fullP)) << "\",\n"
@@ -669,8 +670,8 @@ private:
         if (n->isContainer() && (maxDepth < 0 || curDepth < maxDepth) && !n->children.empty()) {
             std::vector<const FsNode*> sorted;
             for (const auto& c : n->children) {
-                if (metricBytes(c.get(), useLogical) >= minBytes) {
-                    sorted.push_back(c.get());
+                if (metricBytes(c, useLogical) >= minBytes) {
+                    sorted.push_back(c);
                 }
             }
             std::sort(sorted.begin(), sorted.end(), [&](const FsNode* a, const FsNode* b) {
@@ -682,7 +683,10 @@ private:
                 out << ",\n" << pad << "\"children\": [\n";
                 for (size_t i = 0; i < sorted.size(); ++i) {
                     out << pad << "  {\n";
-                    emitNodeJson(sorted[i], curDepth + 1, maxDepth, topLimit, minBytes, useLogical, rootTotal, indent + 4, out);
+                    std::wstring childPath = (fullP.empty() || fullP.back() == L'\\')
+                        ? (fullP + std::wstring(sorted[i]->name))
+                        : (fullP + L"\\" + std::wstring(sorted[i]->name));
+                    emitNodeJson(sorted[i], curDepth + 1, maxDepth, topLimit, minBytes, useLogical, rootTotal, indent + 4, out, childPath);
                     out << "\n" << pad << "  }" << (i + 1 < sorted.size() ? "," : "") << "\n";
                 }
                 out << pad << "]";
