@@ -50,8 +50,9 @@ When coordinating multiple autonomous agents or subagents to scan multiple parti
    - Partition file counts vary by orders of magnitude (e.g., a lightweight data partition with 50k files finishes in sub-second time, while a heavily loaded partition with 1M+ files takes 10+ seconds). Do not mistake large file-count volume traversal for a stalled subagent.
    - The system drive (C:\) incurs additional latency from Windows Defender minifilter inspections (`WdFilter.sys`), OS background I/O, and ACL access checks on protected system directories.
 
-4. **Always Use Quiet Mode (`-q`) in Autonomous Pipelines**:
-   - AllocSight's interactive dynamic terminal ticker writes real-time progress updates to `stderr`. In headless AI agent subshell environments, passing `-q` suppresses terminal redraws and avoids console lock contention for maximum throughput.
+4. **Always Use Structured JSON (`-j`) or Quiet Mode (`-q`) in Autonomous Pipelines**:
+   - AllocSight automatically disables its interactive ANSI progress ticker when `stderr` is piped (non-TTY). Passing `-j` emits machine-readable JSON with `file:///` URIs, a `telemetry` summary (`filesCount`, `dirsCount`, `accessErrors`, `elapsedMs`, `hardLinksDeduped`, `wasCancelled`), and structured `{"error": "..."}` errors.
+   - Note that `-d <N>` only limits `tree` display depth without truncating scan totals; use `--scan-depth <N>` only when intentionally pruning slow portable-device scans.
 
 5. **Scanning Smartphones & Portable Devices (`--unlocaldisk`)**:
    - Smartphones connected via USB use MTP (Windows Portable Devices) and do not have drive letters.

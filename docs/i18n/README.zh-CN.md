@@ -1,4 +1,4 @@
-![AllocSight Banner](assets/banner.png?v=1.1.2)
+![AllocSight Banner](assets/zh-CN/banner.png?v=1.1.3-2)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-0284c7.svg?style=flat-square)](../../LICENSE)
 [![Standard: C++17](https://img.shields.io/badge/C%2B%2B-17-4f46e5.svg?style=flat-square)](../../src/allocsight.cpp)
@@ -30,7 +30,7 @@
 
 不同于仅统计文件逻辑字节长度（`nFileSizeLow` / `nFileSizeHigh`）的传统目录统计工具，AllocSight 直接按目标卷的真实 **NTFS 物理簇分配（Physical Cluster Allocation）** 进行空间核算，精确处理文件系统簇对齐、NTFS LZNT1/XPRESS 透明压缩、稀疏文件（Sparse Files）、云端零占用占位符以及 NTFS 备用数据流（ADS）。
 
-![AllocSight Terminal Output](assets/terminal-demo.png)
+![AllocSight Terminal Output](assets/zh-CN/terminal-demo.png?v=1.1.3-2)
 
 ---
 
@@ -56,17 +56,19 @@
 
 ## 系统架构与执行管线
 
-![AllocSight System Architecture](assets/architecture.png)
+![AllocSight System Architecture](assets/zh-CN/architecture.png?v=1.1.3-2)
 
 代码库采用模块化头文件架构，位于 [`src/`](../../src/) 目录下：
 
 | 模块文件 | 核心职责说明 |
 | :--- | :--- |
-| [`src/alloc_types.hpp`](../../src/alloc_types.hpp) | 定义 `FsNode` 内存文件树节点、`VolumeMetrics` 磁盘簇几何对齐计算、`SeBackupPrivilege` 备份特权令牌提权、UTF-8/UTF-16 转换及 RFC 8089 `file:///` 链接编码。 |
-| [`src/alloc_scanner.hpp`](../../src/alloc_scanner.hpp) | 实现 `ParallelScanner` 多线程目录工作队列、Win32 `FindFirstFileExW` 大页枚举、重解析点死循环拦截以及 `NtfsStreamInspector`（`FindFirstStreamW`）。 |
-| [`src/alloc_filter.hpp`](../../src/alloc_filter.hpp) | 实现 `QueryFilter` 非递归双指针回溯通配符匹配器（`wildcardMatch`）、`MetricPredicate` 与 `AttributePredicate` 规则向量求值及子树裁剪重聚合。 |
-| [`src/alloc_views.hpp`](../../src/alloc_views.hpp) | 实现 `ReportEngine` 六大视图渲染器（`drives`、`tree`、`top`、`categories`、`analyze`、`report`）及启发式空间清理分类规则。 |
-| [`src/allocsight.cpp`](../../src/allocsight.cpp) | 宽字符命令行入口（`wmain`）、参数解析器以及扫描性能遥测摘要输出。 |
+| [`src/alloc_types.hpp`](../../src/alloc_types.hpp) | 定义 `NodeArena` 内存池（`64 KB`–`1 MB`）、可平凡析构的 `FsNode`（`104 B`）与 `FsNodePtr`、`VolumeMetrics` 簇对齐几何计算、`ScanSummary`、安全数值解析以及 RFC 8089 URI 编码（`file:///`、`wpd:///`、`adb:///`）。 |
+| [`src/alloc_scanner.hpp`](../../src/alloc_scanner.hpp) | 实现 `ParallelScanner` 自适应多线程工作队列、Win32 `FindFirstFileExW` 大页枚举、64 分片硬链接去重、重解析点死循环拦截及 `NtfsStreamInspector`（`FindFirstStreamW`）。 |
+| [`src/alloc_wpd.hpp`](../../src/alloc_wpd.hpp) | 实现 `WpdManager` 与 `WpdScanner` 零依赖 MTP/WPD 便携设备 COM 遍历引擎（`--unlocaldisk`），配合 RAII `ComScope` 生命周期管理。 |
+| [`src/alloc_adb.hpp`](../../src/alloc_adb.hpp) | 实现 `AdbManager` 与 `AdbScanner` Android ADB 存储透视（`dumpsys diskstats` + `stat` 残留探测），支持句柄隔离的 `CreateProcessW` 与按序列号隔离的离线快照。 |
+| [`src/alloc_filter.hpp`](../../src/alloc_filter.hpp) | 实现 `QueryFilter` 非递归双指针通配符匹配器（`wildcardMatch`）、`MetricPredicate` 与 `AttributePredicate` 规则求值、保留硬链接标记的子树裁剪及安全边界解析。 |
+| [`src/alloc_views.hpp`](../../src/alloc_views.hpp) | 实现 `ReportEngine` 六大视图渲染器（`drives`、`tree`、`top`、`categories`、`analyze`、`report`）、JSON `"telemetry"` 遥测输出及空间清理诊断规则。 |
+| [`src/allocsight.cpp`](../../src/allocsight.cpp) | 宽字符命令行入口（`wmain`）、单遍参数解析器、结构化 JSON 错误输出及执行遥测摘要。 |
 
 ---
 
@@ -74,37 +76,36 @@
 
 当主流 AI Agent（如 Claude Code、Cursor、Codex、Antigravity 等）在 Windows 平台上执行磁盘空间诊断与清理任务时，通常只能临时调用系统 Shell 管道（`PowerShell Get-ChildItem`）、现场编写脚本（`Python os.walk` / `Node.js fs`），或调用通用的 CLI 工具。
 
-为了提供 100% 真实、严禁作弊、完全可复现的对比数据，我们在配置 4 KB 簇大小的 NTFS 固态硬盘上生成了包含 **100,000 个文件、1,100 个目录** 的确定性基准测试语料库（每个文件 512 字节：**逻辑数据 48.8 MB，真实物理簇占用 390.6 MB**）。在完全相同的热缓存环境下对所有工具与核心配置进行了基准实测（中位数取 5 次运行，可通过 [`benchmarks/run_benchmark.ps1`](../../benchmarks/run_benchmark.ps1) 完整复现）：
+为了提供 100% 真实、严禁作弊、完全可复现的对比数据，我们在配置 4 KB 簇大小的 NTFS 固态硬盘上生成了包含 **100,000 个文件、1,101 个目录**（`1,100` 个嵌套子目录 + 根目录）的确定性基准测试语料库（每个文件 512 字节：**逻辑数据 48.8 MB，真实物理簇占用 390.6 MB**）。在 **Windows 11 x64 NVMe SSD（Intel Core i5-12500H，12 核 16 线程）** 完全相同的热缓存环境下，对本机已安装的全部扫描方案进行了基准实测（快工具取 5 次运行中位数，多秒级脚本取 2～3 次运行中位数；可通过 [`benchmarks/run_benchmark.ps1`](../../benchmarks/run_benchmark.ps1) 复现）：
 
-![AllocSight Benchmark Comparison](assets/benchmark.png?v=1.1.2)
+![AllocSight Benchmark Comparison](assets/zh-CN/benchmark.png?v=1.1.3-2)
 
 | 扫盘方案 / 工具类型 | 扫描实测耗时 | 文件吞吐率 | 相对耗时倍率 | 物理簇核算 (390.6 MB) | 结构化 JSON 输出 | 死循环与云占位安全 |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **dua v2.45.0 (Rust `jwalk` 并发)** | **142.7 ms** | **700,771 个/秒** | **0.85x (快 1.18 倍)** | 仅逻辑大小 (Windows 下 48.8 MB) | 无 (交互终端 / 文本) | 基础符号链接过滤 |
-| **AllocSight v1.1.2 (16 核心)** (`-t 16`) | **168.4 ms** | **593,824 个/秒** | **1.00x (基准)** | **100% 精确 (物理+逻辑双核算)** | **内置支持 (`file:///` 协议)** | **内核代号校验 + 云占位 0 字节保护** |
-| **AllocSight v1.1.2 (4 核心)** (`-t 4`) | **215.8 ms** | 463,392 个/秒 | 慢 1.28 倍 | **100% 精确 (物理+逻辑双核算)** | **内置支持 (`file:///` 协议)** | **内核代号校验 + 云占位 0 字节保护** |
-| **Robocopy (`/L /S /BYTES /MT:16`)** | **223.7 ms** | 447,027 个/秒 | 慢 1.33 倍 | 仅逻辑大小 (48.8 MB) | 无 (仅扁平文本汇总) | 内置基础遍历 |
-| **AllocSight v1.1.2 (2 核心)** (`-t 2`) | **341.6 ms** | 292,740 个/秒 | 慢 2.03 倍 | **100% 精确 (物理+逻辑双核算)** | **内置支持 (`file:///` 协议)** | **内核代号校验 + 云占位 0 字节保护** |
-| **PowerShell 7 (`.NET EnumerateFiles`)** | **398.6 ms** | 250,878 个/秒 | 慢 2.37 倍 | 仅逻辑大小 (48.8 MB) | 无 (需编写脚本) | 遇只读/权限拒绝目录直接崩溃 |
-| **Python 3.13 (`os.scandir` + 缓存 stat)** | **420.4 ms** | 237,869 个/秒 | 慢 2.50 倍 | 仅逻辑大小 (48.8 MB) | 需编写脚本 | 单线程受 GIL 限制 |
-| **AllocSight v1.1.2 (1 核心)** (`-t 1`) | **612.3 ms** | 163,322 个/秒 | 慢 3.64 倍 | **100% 精确 (物理+逻辑双核算)** | **内置支持 (`file:///` 协议)** | **内核代号校验 + 云占位 0 字节保护** |
-| **CMD (`cmd.exe /c dir /s /a /-c`)** | **1,172.5 ms** | 85,288 个/秒 | 慢 6.96 倍 | 仅逻辑大小 (48.8 MB) | 无 (倾倒数千行文本撑爆上下文) | 无法处理深层循环符号链接 |
-| **PowerShell 7 (`Get-ChildItem -Recurse`)** | **2,361.9 ms** | 42,339 个/秒 | 慢 14.03 倍 | 仅逻辑大小 (48.8 MB) | 无 (`FileInfo` 对象开销极大) | 默认深入交接点引发死循环 |
-| **dust v1.2.6 (Rust `rayon` 并发)** | **3,313.3 ms** | 30,181 个/秒 | 慢 19.68 倍 | 精确 (390.6 MB) | 支持 (`-j`) | 逐文件打开内核句柄查 ID 致耗时飙升 |
-| **Node.js v22 (`fs.readdirSync` + stat)** | **19,791.8 ms** | 5,053 个/秒 | 慢 117.53 倍 | 仅逻辑大小 (48.8 MB) | 需编写脚本 | `Dirent` 无大小，触发 10 万次 stat 系统调用 |
-| **Python 3.13 (`os.walk` + `os.path.getsize`)** | **20,361.3 ms** | 4,911 个/秒 | 慢 120.91 倍 | 仅逻辑大小 (48.8 MB) | 需编写脚本 | 触发 10 万次冗余 `GetFileAttributesExW` 调用 |
-| **Sysinternals `du64.exe` v1.62** | **43,204.1 ms** | 2,315 个/秒 | 慢 256.56 倍 | 精确 (390.6 MB) | 无 (仅控制台打印) | 单线程逐文件流式探测 |
+| **AllocSight v1.1.3 (`-t 16`)** | **78.1 ms** | **1,280,410 个/秒** | **1.00x (基准)** | **100% 精确 (物理+逻辑双核算)** | **内置 (`file:///` + `telemetry`)** | **内核代号校验 + 云占位 0 字节保护** |
+| **AllocSight v1.1.3 (`-t 4`)** | **112.3 ms** | 890,472 个/秒 | 慢 1.44 倍 | **100% 精确 (物理+逻辑双核算)** | **内置 (`file:///` + `telemetry`)** | **内核代号校验 + 云占位 0 字节保护** |
+| **AllocSight v1.1.3 (`-t 2`)** | **137.0 ms** | 729,927 个/秒 | 慢 1.75 倍 | **100% 精确 (物理+逻辑双核算)** | **内置 (`file:///` + `telemetry`)** | **内核代号校验 + 云占位 0 字节保护** |
+| **Robocopy (`/L /S /BYTES /MT:16`)** | **188.8 ms** | 529,661 个/秒 | 慢 2.42 倍 | 仅逻辑大小 (48.8 MB) | 无 (仅扁平文本汇总) | 内置基础遍历 |
+| **PowerShell 7.6 (`.NET EnumerateFiles`)** | **199.4 ms** | 501,505 个/秒 | 慢 2.55 倍 | 仅逻辑大小 (48.8 MB) | 无 (需编写脚本) | 遇只读/权限拒绝目录直接崩溃 |
+| **AllocSight v1.1.3 (`-t 1`)** | **216.0 ms** | 462,963 个/秒 | 慢 2.77 倍 | **100% 精确 (物理+逻辑双核算)** | **内置 (`file:///` + `telemetry`)** | **内核代号校验 + 云占位 0 字节保护** |
+| **Python 3.13.3 (`os.scandir` + 缓存 stat)** | **330.9 ms** | 302,206 个/秒 | 慢 4.24 倍 | 仅逻辑大小 (48.8 MB) | 需编写脚本 | 单线程受 GIL 限制 |
+| **CMD (`cmd.exe /c dir /s /a /-c`)** | **981.0 ms** | 101,937 个/秒 | 慢 12.56 倍 | 仅逻辑大小 (48.8 MB) | 无 (倾倒数千行文本撑爆上下文) | 无法处理深层循环符号链接 |
+| **PowerShell 7.6 (`Get-ChildItem -Recurse`)** | **1,557.5 ms** | 64,205 个/秒 | 慢 19.94 倍 | 仅逻辑大小 (48.8 MB) | 无 (`FileInfo` 对象开销极大) | 默认深入交接点引发死循环 |
+| **Python 3.13.3 (`os.walk` + `os.path.getsize`)** | **12,199.2 ms** | 8,197 个/秒 | 慢 156.20 倍 | 仅逻辑大小 (48.8 MB) | 需编写脚本 | 触发 10 万次冗余 `GetFileAttributesExW` 调用 |
+| **Node.js v24.19 (`fs.readdirSync` + stat)** | **12,291.1 ms** | 8,136 个/秒 | 慢 157.38 倍 | 仅逻辑大小 (48.8 MB) | 需编写脚本 | `Dirent` 无大小，触发 10 万次 stat 系统调用 |
 
-### 多核扩展性与老旧设备算力模拟（1 ~ 16 核心实测）
+> **真实大分区全盘实测校验（同宿主机、非管理员 `BackupPriv=OFF`）**：扫描一个 465.7 GB NTFS 分区（含 **2,754,399 个文件、333,612 个目录**，已分配空间 **367.7 GB**），16 线程冷缓存首次扫描耗时 **26.32 秒**，热缓存复扫耗时 **15.60 秒**。
 
-为确保在老旧低配设备（如单核云虚拟机、老款双核办公笔记本、迷你工控机）上依然具备亚秒级性能，AllocSight 支持通过 `-t <N>` 参数显式限制并发工作线程数。以下为在基准测试集（100,000 个文件，NTFS 4 KB 簇）上测试的**多核心扩展曲线与老设备模拟性能**：
+### 多核扩展性与老旧设备算力模拟（1 ~ 16 工作线程实测）
 
-| 硬件配置画像 / 线程参数 | 模拟核心数 | 10万文件实测耗时 | 文件吞吐率 | 相对单核倍率 | 对比主流扫描方式优势 |
+为确保在老旧低配设备（如单核云虚拟机、双核办公笔记本）及多 Agent 线程预算场景下依然具备亚秒级性能，AllocSight 支持通过 `-t <N>` 参数显式限制并发工作线程数。以下为在基准测试集（100,000 个文件，NTFS 4 KB 簇）上实测的多线程扩展数据：
+
+| 硬件配置画像 / 线程参数 | 工作线程数 | 10万文件实测耗时 | 文件吞吐率 | 相对单线程加速 | 对比主流扫描方式优势 |
 | :--- | :---: | :---: | :---: | :---: | :--- |
-| **AllocSight（极低配单核/虚拟机）** (`-t 1`) | **1 核心** (模拟 10 年前老旧单核机器) | **612.3 ms** | 163,322 个/秒 | 1.00x | **单核性能依然碾压多核运行的 PowerShell 7 (快 3.8x) 与 Python (快 33x)** |
-| **AllocSight（老款双核笔记本）** (`-t 2`) | **2 核心** (模拟入门级轻薄本 / 迷你工控机) | **341.6 ms** | 292,740 个/秒 | 1.79x | **比 16 核满载运行的 dust 快 9.7x，比 PowerShell 7 快 6.9x** |
-| **AllocSight（主流四核电脑）** (`-t 4`) | **4 核心** (主流普通办公台式机) | **215.8 ms** | 463,392 个/秒 | 2.84x | **亚秒级瞬时完成，比 Python os.scandir 快 1.9x** |
-| **AllocSight v1.1.2（多核工作站满血）** (`-t 16`) | **16 核心** (现代高配多核处理器) | **168.4 ms** | **593,824 个/秒** | **3.64x** | **本地工作池无锁调度，全局锁竞争降低 80%+** |
+| **AllocSight (`-t 1`)** | **1 线程** (单核虚拟机 / 老旧单核 PC) | **216.0 ms** | 462,963 个/秒 | 1.00x | **单线程下依然快于 Python `os.scandir`（1.5x）、`Get-ChildItem`（7.2x）和 Node.js/`os.walk`（56x）** |
+| **AllocSight (`-t 2`)** | **2 线程** (双核轻薄本 / 低功耗设备) | **137.0 ms** | 729,927 个/秒 | 1.58x | **反超 16 线程 Robocopy（1.4x），比 Python `os.scandir` 快 2.4x** |
+| **AllocSight (`-t 4`)** | **4 线程** (四核电脑 / 4 Agent 配额) | **112.3 ms** | 890,472 个/秒 | 1.92x | **比 Robocopy `/MT:16` 快 1.7x，同时留出 12 个逻辑核余量** |
+| **AllocSight v1.1.3 (`-t 16`)** | **16 线程** (现代多核处理器) | **78.1 ms** | **1,280,410 个/秒** | **2.77x** | **顶层自适应任务分发 + 64KB–1MB `NodeArena` + `104 B` 平凡析构 `FsNode`** |
 
 ### 多 Agent 与多盘高并发扫描拓扑优化指南
 
@@ -125,16 +126,14 @@
 
 ### 性能差异与工程实现机制分析
 
-1. **标量累加 vs. 内存树构建（dua 与 AllocSight 的设计取向）**：
-   在纯粹统计文件总大小的测试中，dua 耗时 142.7 ms，AllocSight (16 核) 耗时 168.4 ms，差距约 25 ms。
-   - **dua 的设计**：定位为轻量交互式 TUI 工具。在遍历目录时直接将内核返回的字节大小在 CPU 寄存器中做原子累加，不分配堆内存构建目录树，也不做 4 KB 物理簇对齐换算与文件语义分类。
-   - **AllocSight 的设计**：定位为面向 AI Agent 与复杂工程分析的基础工具。在亚秒级快速遍历的同时，在内存中构建完整的 `FsNode` 层次树，计算每个子目录的物理簇占用百分比、执行冗余规则诊断，并生成带 `file:///` 超链接的结构化输出。
+1. **百毫秒内构建完整目录树与簇统计（10 万文件仅 78.1 ms）**：
+   不同于 `robocopy /L` 等纯标量累加工具，AllocSight 在 **78.1 ms**（约 128 万文件/秒）内同时完成了完整的 `FsNode` 层次树构建、4 KB 物理簇对齐、重解析点安全校验以及 JSON 序列化——实测仍比 16 线程 Robocopy 快 **2.4 倍**，比 `.NET EnumerateFiles` 快 **2.5 倍**。v1.1.3 修复了宽树顶层线程饥饿问题，`NodeArena` 支持 `64 KB` 起步按需倍增，`FsNode` 节点瘦身至 `104 B` 且无需析构遍历。
 2. **物理簇对齐 vs. 逻辑大小**：
    在 NTFS 文件系统中，小文件占用整块物理簇（默认 4 KB）。本基准测试包含 10 万个 512 字节文件：
    - 仅统计逻辑大小时显示为 48.8 MB，无法反映磁盘真实空间消耗。
    - AllocSight 兼顾输出 **48.8 MB 逻辑大小**与 **390.6 MB 真实物理簇占用**，避免 Agent 误判磁盘可用空间。
 3. **原生 Win32 大页目录流批处理 (`FIND_FIRST_EX_LARGE_FETCH`)**：
-   AllocSight 批量汲取目录项。Python `os.walk` 与 Node.js `fs` 丢弃了底层目录流已包含的文件大小元数据，导致后续触发了超过 100,000 次冗余的内核属性系统调用，耗时均达到 20 秒左右（慢约 100 倍）。
+   AllocSight 批量汲取目录项。Python `os.walk` 与 Node.js `fs` 丢弃了底层目录流已包含的文件大小元数据，导致后续触发了 100,000 次冗余属性系统调用，耗时均达到 12 秒以上（慢超 150 倍）。
 4. **云同步占位文件零落盘保护 (`FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS`)**：
    未本地下载的 OneDrive / iCloud 云端文件逻辑大小巨大，但实际磁盘占用为 0。AllocSight 自动识别云占位属性并将其实际物理占用计为 0 字节，防止 AI 产生误判决策。
 
@@ -165,18 +164,19 @@ allocsight <command> [path] [options]
 | 选项标志 | 参数值 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- |
 | `-f`, `--filter` | `<expr>` | *(无)* | 在聚合与渲染前应用分号分隔的过滤条件表达式。 |
-| `-d`, `--depth` | `<int>` | `2` | `tree` 模式下展开的最大目录层级深度。 |
+| `-d`, `--depth` | `<int>` | `2` | `tree` 模式下展开**显示**的最大目录层级深度（`-1` 为不限制），不再截断物理扫描范围。 |
+| `--scan-depth` | `<int>` | `-1`（不限制） | 显式限制扫描阶段遍历深度（适合慢速 MTP 便携设备按浅层探测）。 |
 | `-n`, `--top` | `<int>` | `20` | 每个层级或排行榜输出的最大条目数。 |
 | `-m`, `--min-size` | `<size>` | `0` | 最小显示空间阈值（如 `50mb`、`1gb`）。 |
-| `-t`, `--threads` | `<int>` | `auto` | 指定并发扫描工作线程数（默认根据 CPU 硬件并发数自动设定为 `8..16`）。 |
+| `-t`, `--threads` | `<int>` | `auto` | 指定并发扫描工作线程数 `1..256`（默认根据 CPU 硬件并发数自动设定为 `8..16`）。 |
 | `-o`, `--output` | `<file>` | `stdout` | 将输出结果直接写入指定文件（UTF-8 编码）。 |
 | `--files` | *(无)* | `false` | 在 `top` 或 `tree` 视图中仅包含普通文件。 |
 | `--folders` | *(无)* | `false` | 在 `top` 或 `tree` 视图中仅包含目录。 |
 | `--ads` | *(无)* | `false` | 使用 `FindFirstStreamW` 扫描 NTFS 备用数据流。 |
 | `--hardlinks` | *(无)* | `false` | 去重 NTFS 硬链接（防止 WinSxS / 系统目录重复累加物理大小）。 |
 | `--logical` | *(无)* | `false` | 按逻辑字节大小而非物理簇分配大小进行排序和展示。 |
-| `--unlocaldisk` | *(无)* | `false` | 启用非本地 / 便携式设备（智能手机、MTP/WPD 存储）扫描。扫描 `wpd:` 目标时强制必需。 |
-| `-j`, `--json` | *(无)* | `false` | 输出结构化 JSON，供程序或 AI Agent 解析调用。 |
+| `--unlocaldisk` | *(无)* | `false` | 启用非本地 / 便携式设备扫描（支持 `wpd:` MTP/WPD 与 `adb:` Android ADB）。 |
+| `-j`, `--json` | *(无)* | `false` | 输出结构化 JSON（包含 `telemetry` 遥测字段与 JSON 错误对象），供程序或 AI Agent 解析调用。 |
 | `-q`, `--quiet` | *(无)* | `false` | 静默模式，不在 `stderr` 输出扫描耗时与遥测摘要。 |
 
 ### 常用命令示例
@@ -256,7 +256,7 @@ allocsight analyze "wpd:0" -n 30 --unlocaldisk -q
 
 ## AI Agent 与 JSON 遥测集成
 
-在任意子命令后附加 `-j` / `--json` 参数，程序将在标准输出生成严格转义的 UTF-8 JSON 数据，并自动关闭 `stderr` 进度输出。所有候选条目均包含原生 Windows 路径与可点击的 `fileUri` 字段：
+在任意子命令后附加 `-j` / `--json` 参数，程序将在标准输出生成严格转义的 UTF-8 JSON 数据，并自动关闭 `stderr` 进度输出。所有扫描响应均附带 `telemetry` 对象（包含 `version`、`elapsedMs`、`filesCount`、`dirsCount`、`accessErrors`、`hardLinksDeduped`、`wasCancelled` 等），且遇到参数或路径异常时也会在 `stdout` 返回结构化 `{"error": "..."}`，确保 Agent 解析器不会崩溃：
 
 ```json
 {
@@ -278,17 +278,30 @@ allocsight analyze "wpd:0" -n 30 --unlocaldisk -q
       "path": "D:\\Cache\\pip\\http-v2",
       "fileUri": "file:///D:/Cache/pip/http-v2"
     }
-  ]
+  ],
+  "telemetry": {
+    "version": "1.1.3",
+    "elapsedMs": 78.10,
+    "filesCount": 100000,
+    "dirsCount": 1101,
+    "altStreamsCount": 0,
+    "hardLinksDeduped": 0,
+    "hardLinksBytesSaved": 0,
+    "accessErrors": 0,
+    "threadsUsed": 16,
+    "backupPrivilege": false,
+    "wasCancelled": false
+  }
 }
 ```
 
-关于 AI Agent 的详细调用规范，请参阅 [`SKILL.md`](../../SKILL.md)。
+关于 AI Agent 的详细调用规范与版本更新记录，请参阅 [`SKILL.md`](../../SKILL.md) 与 [`CHANGELOG.md`](../../CHANGELOG.md)。
 
 ---
 
 ## 源码编译指南
 
-AllocSight 仅需支持 C++17 的 Windows x64 编译器（`MinGW-w64 GCC/Clang` 或 `MSVC`），仅链接 Windows 标准系统库（`kernel32`、`advapi32`）。
+AllocSight 仅需支持 C++17 的 Windows x64 编译器（`MinGW-w64 GCC/Clang` 或 `MSVC`），仅链接 Windows 标准系统库（`kernel32`、`advapi32`、`ole32`、`oleaut32`、`uuid`）。
 
 ### 方式一：PowerShell 构建脚本（MinGW-w64）
 
@@ -299,7 +312,7 @@ AllocSight 仅需支持 C++17 的 Windows x64 编译器（`MinGW-w64 GCC/Clang` 
 或直接单行编译：
 
 ```powershell
-g++ -O3 -s -std=c++17 -municode -static src/allocsight.cpp -o allocsight.exe
+g++ -O3 -s -std=c++17 -municode -static src/allocsight.cpp -lole32 -loleaut32 -luuid -o allocsight.exe
 ```
 
 ### 方式二：CMake（支持 MSVC 或 MinGW-w64）

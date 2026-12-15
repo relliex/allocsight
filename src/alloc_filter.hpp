@@ -186,30 +186,42 @@ public:
         return true;
     }
 
-    std::unique_ptr<FsNode> applyToTree(const FsNode* root) const {
+    FsNodePtr applyToTree(const FsNode* root) const {
         if (!root) return nullptr;
-        auto out = std::make_unique<FsNode>();
-        out->arena = std::make_unique<NodeArena>();
+        auto outArena = std::make_unique<NodeArena>();
+        FsNode* out = outArena->create<FsNode>();
         out->kind = root->kind;
-        wchar_t* rootNameBuf = out->arena->copyWideString(root->name.data(), root->name.size());
+        wchar_t* rootNameBuf = outArena->copyWideString(root->name.data(), root->name.size());
         out->name = std::wstring_view(rootNameBuf, root->name.size());
         out->winAttrs = root->winAttrs;
         out->createdAt = root->createdAt;
         out->accessedAt = root->accessedAt;
         out->modifiedAt = root->modifiedAt;
         out->isAltStream = root->isAltStream;
+        out->isHardLink = root->isHardLink;
+        out->diagTag = root->diagTag;
         out->volumeTotalBytes = root->volumeTotalBytes;
         out->volumeFreeBytes = root->volumeFreeBytes;
 
+        std::vector<FsNode*> kept;
+        kept.reserve(root->children.size());
         for (const auto& c : root->children) {
-            FsNode* fc = cloneSubtree(c, false, *out->arena);
-            if (fc) out->appendChild(fc);
+            FsNode* fc = cloneSubtree(c, false, *outArena);
+            if (fc) {
+                fc->parent = out;
+                kept.push_back(fc);
+            }
         }
-        if (out->children.empty() && root->isContainer() && !root->isVolume() && !excludeDirGlobs_.empty()) {
+        if (!kept.empty()) {
+            FsNode** ptrArray = outArena->allocNodePointers(kept.size());
+            std::memcpy(ptrArray, kept.data(), kept.size() * sizeof(FsNode*));
+            out->children.assignFromArena(ptrArray, static_cast<uint32_t>(kept.size()));
+        }
+        if (out->children.empty() && root->isContainer() && !root->isVolume() && !excludeDirGlobsW_.empty()) {
             return nullptr;
         }
         out->aggregateBottomUp();
-        return out;
+        return FsNodePtr(out, FsNodeDeleter{std::move(outArena)});
     }
 
     std::string classifyFile(std::wstring_view fileName) const {
@@ -265,14 +277,15 @@ private:
             copy->accessedAt = node->accessedAt;
             copy->modifiedAt = node->modifiedAt;
             copy->isAltStream = node->isAltStream;
+            copy->isHardLink = node->isHardLink;
+            copy->diagTag = node->diagTag;
             return copy;
         }
 
         if (node->isContainer()) {
-            if (!isRoot && !node->isVolume() && !excludeDirGlobs_.empty()) {
-                std::string dname = asciiLower(wideToUtf8(node->name));
-                for (const auto& exD : excludeDirGlobs_) {
-                    if (wildcardMatch(dname, exD)) return nullptr;
+            if (!isRoot && !node->isVolume() && !excludeDirGlobsW_.empty()) {
+                for (const auto& exD : excludeDirGlobsW_) {
+                    if (wildcardMatchW(node->name, exD)) return nullptr;
                 }
             }
 
@@ -285,12 +298,24 @@ private:
             copy->accessedAt = node->accessedAt;
             copy->modifiedAt = node->modifiedAt;
             copy->isAltStream = node->isAltStream;
+            copy->isHardLink = node->isHardLink;
+            copy->diagTag = node->diagTag;
             copy->volumeTotalBytes = node->volumeTotalBytes;
             copy->volumeFreeBytes = node->volumeFreeBytes;
 
+            std::vector<FsNode*> kept;
+            kept.reserve(node->children.size());
             for (const auto& c : node->children) {
                 FsNode* fc = cloneSubtree(c, false, arena);
-                if (fc) copy->appendChild(fc);
+                if (fc) {
+                    fc->parent = copy;
+                    kept.push_back(fc);
+                }
+            }
+            if (!kept.empty()) {
+                FsNode** ptrArray = arena.allocNodePointers(kept.size());
+                std::memcpy(ptrArray, kept.data(), kept.size() * sizeof(FsNode*));
+                copy->children.assignFromArena(ptrArray, static_cast<uint32_t>(kept.size()));
             }
 
             if (copy->children.empty() && !isRoot) return nullptr;
@@ -413,7 +438,8 @@ private:
         size_t i = 0;
         while (i < rhs.size() && ((rhs[i] >= '0' && rhs[i] <= '9') || rhs[i] == '.')) ++i;
         if (i == 0) return false;
-        double val = std::stod(rhs.substr(0, i));
+        double val = 0.0;
+        if (!parseNonNegDoubleSafe(std::string_view(rhs).substr(0, i), val)) return false;
         std::string unit = trimWhitespace(rhs.substr(i));
         if (unit.empty()) unit = "b";
 
@@ -435,7 +461,9 @@ private:
                     return false;
                 }
             }
-            uint64_t threshold = static_cast<uint64_t>(val * static_cast<double>(byteScale));
+            double scaled = val * static_cast<double>(byteScale);
+            if (!std::isfinite(scaled) || scaled > static_cast<double>(UINT64_MAX)) return false;
+            uint64_t threshold = static_cast<uint64_t>(scaled);
             metricPredicates_.push_back(MetricPredicate{kind, (op == '<'), threshold});
             return true;
         }
@@ -451,7 +479,9 @@ private:
         else if (unit == "y" || unit == "yr" || unit == "yrs" || unit == "year" || unit == "years") timeScale = 365ULL * 86400ULL * kSecTicks;
 
         if (timeScale == 0) return false;
-        uint64_t ticks = static_cast<uint64_t>(val * static_cast<double>(timeScale));
+        double scaledTicks = val * static_cast<double>(timeScale);
+        if (!std::isfinite(scaledTicks) || scaledTicks > static_cast<double>(UINT64_MAX)) return false;
+        uint64_t ticks = static_cast<uint64_t>(scaledTicks);
 
         MetricKind kind = MetricKind::ModifiedAgeTicks;
         if (!lhs.empty()) {

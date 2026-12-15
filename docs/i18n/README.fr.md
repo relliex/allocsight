@@ -1,4 +1,4 @@
-![AllocSight Banner](assets/banner.png?v=1.1.2)
+![AllocSight Banner](assets/fr/banner.png?v=1.1.3-2)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-0284c7.svg?style=flat-square)](../../LICENSE)
 [![Standard: C++17](https://img.shields.io/badge/C%2B%2B-17-4f46e5.svg?style=flat-square)](../../src/allocsight.cpp)
@@ -30,7 +30,7 @@
 
 Contrairement aux utilitaires classiques qui ne rapportent que la taille logique des fichiers (`nFileSizeLow` / `nFileSizeHigh`), AllocSight calcule **l'allocation physique réelle des clusters NTFS**, en prenant en compte l'alignement des clusters du système de fichiers, la compression NTFS transparente (LZNT1/XPRESS), les fichiers clairsemés (sparse files), les fichiers de rappel cloud et les flux de données alternatifs (ADS).
 
-![AllocSight Terminal Output](assets/terminal-demo.png)
+![AllocSight Terminal Output](assets/fr/terminal-demo.png?v=1.1.3-2)
 
 ---
 
@@ -56,42 +56,43 @@ Contrairement aux utilitaires classiques qui ne rapportent que la taille logique
 
 ## Architecture du Système
 
-![AllocSight System Architecture](assets/architecture.png)
+![AllocSight System Architecture](assets/fr/architecture.png?v=1.1.3-2)
 
 Le code source est organisé sous forme de pipeline modulaire d'en-têtes C++17 dans [`src/`](../../src/) :
 
 | Module | Responsabilité Principale |
 | :--- | :--- |
-| [`src/alloc_types.hpp`](../../src/alloc_types.hpp) | Arbre `FsNode`, géométrie d'alignement des clusters `VolumeMetrics`, acquisition du privilège `SeBackupPrivilege`, conversion UTF-8/UTF-16 et encodage URI `file:///`. |
-| [`src/alloc_scanner.hpp`](../../src/alloc_scanner.hpp) | File de travail multi-threads `ParallelScanner`, énumération `FindFirstFileExW` à grand tampon, protection contre les cycles de liens symboliques et `NtfsStreamInspector`. |
-| [`src/alloc_filter.hpp`](../../src/alloc_filter.hpp) | Moteur `QueryFilter` avec correspondance de motifs itérative à deux pointeurs (`wildcardMatch`), vecteurs de prédicats `MetricPredicate` / `AttributePredicate` et élagage d'arbres. |
-| [`src/alloc_views.hpp`](../../src/alloc_views.hpp) | Moteurs de rendu `ReportEngine` (`drives`, `tree`, `top`, `categories`, `analyze`, `report`) et règles heuristiques de nettoyage. |
-| [`src/allocsight.cpp`](../../src/allocsight.cpp) | Point d'entrée CLI Unicode (`wmain`), analyse des options et télémétrie d'exécution. |
+| [`src/alloc_types.hpp`](../../src/alloc_types.hpp) | Pool `NodeArena` (`64 Ko`–`1 Mo`), nœuds `FsNode` (`104 o`) à destruction triviale avec `FsNodePtr`, `VolumeMetrics`, `ScanSummary`, `SeBackupPrivilege` et encodage URI (`file:///`, `wpd:///`, `adb:///`). |
+| [`src/alloc_scanner.hpp`](../../src/alloc_scanner.hpp) | File adaptative `ParallelScanner`, énumération `FindFirstFileExW` à grand tampon, déduplication des liens matériels à 64 partitions, garde-fou de boucles et `NtfsStreamInspector`. |
+| [`src/alloc_wpd.hpp`](../../src/alloc_wpd.hpp) | Moteurs `WpdManager` & `WpdScanner` pour périphériques MTP/WPD (`--unlocaldisk`) avec gestion RAII `ComScope`. |
+| [`src/alloc_adb.hpp`](../../src/alloc_adb.hpp) | Scanner Android ADB (`AdbManager` / `AdbScanner`) avec isolation des handles dans `CreateProcessW` et cache par numéro de série. |
+| [`src/alloc_filter.hpp`](../../src/alloc_filter.hpp) | Moteur `QueryFilter` (`wildcardMatch`), évaluation `MetricPredicate` / `AttributePredicate`, élagage préservant les liens matériels et analyse numérique sécurisée. |
+| [`src/alloc_views.hpp`](../../src/alloc_views.hpp) | Moteurs de rendu `ReportEngine` (`drives`, `tree`, `top`, `categories`, `analyze`, `report`), télémétrie JSON et heuristiques de nettoyage. |
+| [`src/allocsight.cpp`](../../src/allocsight.cpp) | Point d'entrée CLI Unicode (`wmain`), analyseur d'options en une passe et erreurs JSON structurées. |
 
 ---
 
 ## Benchmarks de Performance : AllocSight face aux Méthodes d'Analyse IA
 
-Sur un ensemble de test déterministe de **100 000 fichiers répartis dans 1 100 répertoires** sur un volume NTFS avec clusters de 4 Ko (512 octets par fichier : **48,8 Mo logiques contre 390,6 Mo d'allocation physique réelle**), 11 outils ont été mesurés sous Windows (médiane de 5 exécutions avec cache chaud ; reproductible via [`benchmarks/run_benchmark.ps1`](../../benchmarks/run_benchmark.ps1)) :
+Sur un ensemble de test déterministe de **100 000 fichiers répartis dans 1 101 répertoires** sur un volume NTFS avec clusters de 4 Ko (512 octets par fichier : **48,8 Mo logiques contre 390,6 Mo d'allocation physique réelle**), les mesures ont été effectuées sous **Windows 11 x64 NVMe SSD (Intel Core i5-12500H, 12C/16T)** avec cache chaud (médiane de 5 exécutions pour les outils rapides, 2–3 pour les scripts ; reproductible via [`benchmarks/run_benchmark.ps1`](../../benchmarks/run_benchmark.ps1)) :
 
-![AllocSight Benchmark Comparison](assets/benchmark.png?v=1.1.2)
+![AllocSight Benchmark Comparison](assets/fr/benchmark.png?v=1.1.3-2)
 
 | Outil / Méthode d'exécution | Latence Mesurée | Débit de Traitement | Vitesse Relative | Allocation Physique (390,6 Mo) | Export JSON Structuré | Sécurité Boucles & Cloud Recall |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **dua v2.45.0 (Rust `jwalk` parallèle)** | **142,7 ms** | **700 771 fichiers/s** | **0,85x (1,18x plus rapide)** | Logique uniquement (48,8 Mo sous Windows) | Non (TUI interactif / texte) | Filtrage standard des liens |
-| **AllocSight v1.1.2 (16 Cœurs)** (`-t 16`) | **168,4 ms** | **593 824 fichiers/s** | **1,00x (Base)** | **Exacte (Double Physique + Logique)** | **Natif (URIs `file:///`)** | **Contrôle noyau + Cloud Recall 0 o** |
-| **AllocSight v1.1.2 (4 Cœurs)** (`-t 4`) | **215,8 ms** | 463 392 fichiers/s | 1,28x plus lent | **Exacte (Double Physique + Logique)** | **Natif (URIs `file:///`)** | **Contrôle noyau + Cloud Recall 0 o** |
-| **Robocopy (`/L /S /BYTES /MT:16`)** | **223,7 ms** | 447 027 fichiers/s | 1,33x plus lent | Logique uniquement (48,8 Mo) | Non (Résumé texte brut) | Parcours standard intégré |
-| **AllocSight v1.1.2 (2 Cœurs)** (`-t 2`) | **341,6 ms** | 292 740 fichiers/s | 2,03x plus lent | **Exacte (Double Physique + Logique)** | **Natif (URIs `file:///`)** | **Contrôle noyau + Cloud Recall 0 o** |
-| **PowerShell 7 (`.NET EnumerateFiles`)** | **398,6 ms** | 250 878 fichiers/s | 2,37x plus lent | Logique uniquement (48,8 Mo) | Non (Script requis) | Échec sur refus d'accès sans gestion d'erreur |
-| **Python 3.13 (`os.scandir` + stat en cache)** | **420,4 ms** | 237 869 fichiers/s | 2,50x plus lent | Logique uniquement (48,8 Mo) | Script requis | Monothread limité par le GIL |
-| **AllocSight v1.1.2 (1 Cœur)** (`-t 1`) | **612,3 ms** | 163 322 fichiers/s | 3,64x plus lent | **Exacte (Double Physique + Logique)** | **Natif (URIs `file:///`)** | **Contrôle noyau + Cloud Recall 0 o** |
-| **CMD (`cmd.exe /c dir /s /a /-c`)** | **1 172,5 ms** | 85 288 fichiers/s | 6,96x plus lent | Logique uniquement (48,8 Mo) | Non (Surcharge la fenêtre de contexte) | Vulnérable aux chemins profonds |
-| **PowerShell 7 (`Get-ChildItem -Recurse`)** | **2 361,9 ms** | 42 339 fichiers/s | 14,03x plus lent | Logique uniquement (48,8 Mo) | Non (Surcharge mémoire `FileInfo`) | Traverse les jonctions par défaut |
-| **dust v1.2.6 (Rust `rayon` parallèle)** | **3 313,3 ms** | 30 181 fichiers/s | 19,68x plus lent | Exacte (390,6 Mo) | Optionnel (`-j`) | Ouvre un descripteur noyau par fichier |
-| **Node.js v22 (`fs.readdirSync` + stat)** | **19 791,8 ms** | 5 053 fichiers/s | 117,53x plus lent | Logique uniquement (48,8 Mo) | Script requis | `Dirent` sans taille : 100k appels stat |
-| **Python 3.13 (`os.walk` + `os.path.getsize`)** | **20 361,3 ms** | 4 911 fichiers/s | 120,91x plus lent | Logique uniquement (48,8 Mo) | Script requis | 100 000 appels `GetFileAttributesExW` |
-| **Sysinternals `du64.exe` v1.62** | **43 204,1 ms** | 2 315 fichiers/s | 256,56x plus lent | Exacte (390,6 Mo) | Non (Texte console brut) | Inspection séquentielle monothread |
+| **AllocSight v1.1.3 (`-t 16`)** | **78,1 ms** | **1 280 410 fichiers/s** | **1,00x (Base)** | **Exacte (Double Physique + Logique)** | **Natif (`file:///` + `telemetry`)** | **Contrôle noyau + Cloud Recall 0 o** |
+| **AllocSight v1.1.3 (`-t 4`)** | **112,3 ms** | 890 472 fichiers/s | 1,44x plus lent | **Exacte (Double Physique + Logique)** | **Natif (`file:///` + `telemetry`)** | **Contrôle noyau + Cloud Recall 0 o** |
+| **AllocSight v1.1.3 (`-t 2`)** | **137,0 ms** | 729 927 fichiers/s | 1,75x plus lent | **Exacte (Double Physique + Logique)** | **Natif (`file:///` + `telemetry`)** | **Contrôle noyau + Cloud Recall 0 o** |
+| **Robocopy (`/L /S /BYTES /MT:16`)** | **188,8 ms** | 529 661 fichiers/s | 2,42x plus lent | Logique uniquement (48,8 Mo) | Non (Résumé texte brut) | Parcours standard intégré |
+| **PowerShell 7.6 (`.NET EnumerateFiles`)** | **199,4 ms** | 501 505 fichiers/s | 2,55x plus lent | Logique uniquement (48,8 Mo) | Non (Script requis) | Échec sur refus d'accès sans gestion d'erreur |
+| **AllocSight v1.1.3 (`-t 1`)** | **216,0 ms** | 462 963 fichiers/s | 2,77x plus lent | **Exacte (Double Physique + Logique)** | **Natif (`file:///` + `telemetry`)** | **Contrôle noyau + Cloud Recall 0 o** |
+| **Python 3.13.3 (`os.scandir` + stat en cache)** | **330,9 ms** | 302 206 fichiers/s | 4,24x plus lent | Logique uniquement (48,8 Mo) | Script requis | Monothread limité par le GIL |
+| **CMD (`cmd.exe /c dir /s /a /-c`)** | **981,0 ms** | 101 937 fichiers/s | 12,56x plus lent | Logique uniquement (48,8 Mo) | Non (Surcharge la fenêtre de contexte) | Vulnérable aux chemins profonds |
+| **PowerShell 7.6 (`Get-ChildItem -Recurse`)** | **1 557,5 ms** | 64 205 fichiers/s | 19,94x plus lent | Logique uniquement (48,8 Mo) | Non (Surcharge mémoire `FileInfo`) | Traverse les jonctions par défaut |
+| **Python 3.13.3 (`os.walk` + `os.path.getsize`)** | **12 199,2 ms** | 8 197 fichiers/s | 156,20x plus lent | Logique uniquement (48,8 Mo) | Script requis | 100 000 appels `GetFileAttributesExW` |
+| **Node.js v24.19 (`fs.readdirSync` + stat)** | **12 291,1 ms** | 8 136 fichiers/s | 157,38x plus lent | Logique uniquement (48,8 Mo) | Script requis | `Dirent` sans taille : 100k appels stat |
+
+> **Vérification sur Volume Réel (Même Hôte, sans Privilèges Admin)** : L'analyse d'une partition NTFS de 465,7 Go contenant **2 754 399 fichiers et 333 612 répertoires** a pris **26,32 s** (cache froid) et **15,60 s** (cache chaud).
 
 ### Scalabilité Multi-Cœur et Simulation d'Appareils Anciens (1 ~ 16 Cœurs CPU)
 
@@ -99,10 +100,10 @@ Pour garantir des performances sub-seconde sur des configurations modestes ou an
 
 | Profil Matériel / Configuration Threads | Cœurs CPU Actifs | Latence (100k Fichiers) | Débit de Traitement | Accélération Relative | Avantage face aux Outils de Script Classiques |
 | :--- | :---: | :---: | :---: | :---: | :--- |
-| **AllocSight (Mode Hérité Monocœur)** (`-t 1`) | **1 Cœur** (Ancien PC monocœur / VM économique) | **612,3 ms** | 163 322 fichiers/s | 1,00x | **Toujours 3,8x plus rapide que PowerShell 7 et 33x plus rapide que Node.js/Python** |
-| **AllocSight (Basse Consommation Double-Cœur)** (`-t 2`) | **2 Cœurs** (Ancien PC portable double-cœur / IPC) | **341,6 ms** | 292 740 fichiers/s | 1,79x plus rapide | **9,7x plus rapide que dust (16 cœurs), 6,9x plus rapide que PowerShell 7** |
-| **AllocSight (Quad-Cœur Standard)** (`-t 4`) | **4 Cœurs** (PC bureautique standard à 4 cœurs) | **215,8 ms** | 463 392 fichiers/s | 2,84x plus rapide | **Exécution instantanée sub-seconde ; 1,9x plus rapide que Python os.scandir** |
-| **AllocSight v1.1.2 (Station de Travail Complète)** (`-t 16`) | **16 Cœurs** (Processeur multicœur moderne) | **168,4 ms** | **593 824 fichiers/s** | **3,64x plus rapide** | **File hybride avec vol de travail ; contention de verrouillage réduite de >80%** |
+| **AllocSight (`-t 1`)** | **1 Thread** (VM monocœur / ancien PC) | **216,0 ms** | 462 963 fichiers/s | 1,00x | **1,5x plus rapide que Python `os.scandir`, 7,2x plus rapide que `Get-ChildItem` et 56x plus rapide que Node.js/`os.walk`** |
+| **AllocSight (`-t 2`)** | **2 Threads** (Portable double-cœur / basse conso) | **137,0 ms** | 729 927 fichiers/s | 1,58x plus rapide | **1,4x plus rapide que Robocopy (`/MT:16`) et 2,4x plus rapide que Python `os.scandir`** |
+| **AllocSight (`-t 4`)** | **4 Threads** (PC bureautique / budget 4 agents) | **112,3 ms** | 890 472 fichiers/s | 1,92x plus rapide | **1,7x plus rapide que Robocopy `/MT:16` tout en préservant 12 threads libres** |
+| **AllocSight v1.1.3 (`-t 16`)** | **16 Threads** (CPU multicœur moderne) | **78,1 ms** | **1 280 410 fichiers/s** | **2,77x plus rapide** | **Partage adaptatif racine + `NodeArena` (`64Ko–1Mo`) + `FsNode` trivial (`104 o`)** |
 
 ### Guide de Topologie et d'Exécution Concurrente Multi-Agents et Multi-Disques
 
@@ -148,7 +149,8 @@ allocsight <commande> [chemin] [options]
 | Option | Argument | Défaut | Description |
 | :--- | :--- | :--- | :--- |
 | `-f`, `--filter` | `<expr>` | *(aucun)* | Applique des prédicats de filtrage séparés par des points-virgules avant l'agrégation. |
-| `-d`, `--depth` | `<int>` | `2` | Profondeur maximale de l'arbre de répertoires en mode `tree`. |
+| `-d`, `--depth` | `<int>` | `2` | Profondeur maximale affichée en mode `tree` (`-1` = illimitée) sans tronquer le calcul réel. |
+| `--scan-depth` | `<int>` | `-1` | Limite explicitement la profondeur de parcours lors du scan (utile pour MTP lent). |
 | `-n`, `--top` | `<int>` | `20` | Nombre maximal d'entrées affichées par niveau ou tableau. |
 | `-m`, `--min-size` | `<size>` | `0` | Taille minimale allouée pour afficher une entrée (ex. `50mb`, `1gb`). |
 | `-t`, `--threads` | `<int>` | `auto` | Nombre de threads de travail (par défaut : concurrence matérielle bornée à `8..16`). |
@@ -234,7 +236,7 @@ Les expressions de filtre (`-f "<expr>"`) sont composées d'une ou plusieurs cla
 
 ## Intégration Agents IA et JSON
 
-L'ajout de `-j` / `--json` à n'importe quelle commande produit un flux JSON UTF-8 strictement échappé sur `stdout` incluant les champs `path` et `fileUri`. Consultez [`SKILL.md`](../../SKILL.md) pour plus de détails.
+L'ajout de `-j` / `--json` à n'importe quelle commande produit un flux JSON UTF-8 strictement échappé sur `stdout` incluant `path`, `fileUri`, un objet `telemetry` (`version`, `elapsedMs`, `filesCount`, `dirsCount`, `accessErrors`, `hardLinksDeduped`, `wasCancelled`) et des erreurs JSON `{"error": "..."}`. Consultez [`SKILL.md`](../../SKILL.md) et [`CHANGELOG.md`](../../CHANGELOG.md).
 
 ---
 
@@ -249,7 +251,7 @@ L'ajout de `-j` / `--json` à n'importe quelle commande produit un flux JSON UTF
 Ou directement avec `g++` :
 
 ```powershell
-g++ -O3 -s -std=c++17 -municode -static src/allocsight.cpp -o allocsight.exe
+g++ -O3 -s -std=c++17 -municode -static src/allocsight.cpp -lole32 -loleaut32 -luuid -o allocsight.exe
 ```
 
 ### Option 2 : CMake (MSVC ou MinGW-w64)

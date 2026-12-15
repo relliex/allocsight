@@ -9,8 +9,11 @@
 #ifndef _UNICODE
 #define _UNICODE
 #endif
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
 #include <windows.h>
+#include <propidl.h>
 #include <portabledevice.h>
 #include <portabledeviceapi.h>
 #include <portabledevicetypes.h>
@@ -31,6 +34,22 @@ namespace allocsight {
 
 // Forward declaration
 class WpdManager;
+
+// RAII COM apartment guard; automatically calls CoUninitialize() when initialized by this scope
+struct ComScope {
+    bool shouldUninit = false;
+    explicit ComScope(DWORD coinit = COINIT_MULTITHREADED) {
+        HRESULT hr = CoInitializeEx(nullptr, coinit);
+        shouldUninit = (hr == S_OK || hr == S_FALSE);
+    }
+    ~ComScope() {
+        if (shouldUninit) {
+            CoUninitialize();
+        }
+    }
+    ComScope(const ComScope&) = delete;
+    ComScope& operator=(const ComScope&) = delete;
+};
 
 // Lightweight COM pointer wrapper for automatic Release()
 template <typename T>
@@ -87,7 +106,7 @@ public:
             pClientInfo->SetStringValue(WPD_CLIENT_NAME, L"AllocSight");
             pClientInfo->SetUnsignedIntegerValue(WPD_CLIENT_MAJOR_VERSION, 1);
             pClientInfo->SetUnsignedIntegerValue(WPD_CLIENT_MINOR_VERSION, 1);
-            pClientInfo->SetUnsignedIntegerValue(WPD_CLIENT_REVISION, 2);
+            pClientInfo->SetUnsignedIntegerValue(WPD_CLIENT_REVISION, 3);
         }
         return pClientInfo;
     }
@@ -120,7 +139,7 @@ public:
 
     static std::vector<WpdDeviceInfo> enumerateDevices() {
         std::vector<WpdDeviceInfo> result;
-        CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        ComScope com;
 
         ComPtr<IPortableDeviceManager> pMgr;
         if (FAILED(CoCreateInstance(CLSID_PortableDeviceManager, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&pMgr))) || !pMgr) {
@@ -361,7 +380,7 @@ public:
     }
 };
 
-// Check if a path specifies a WPD / MTP portable device (e.g., "wpd:0", "wpd:Xiaomi\DCIM", "此电脑\ANG-AN00\内部存储")
+// Check if a path specifies a WPD / MTP portable device (e.g., "wpd:0", "wpd:Phone\DCIM", "This PC\Phone\Internal Storage")
 inline bool isWpdTarget(std::wstring_view p) {
     while (!p.empty() && (p.front() == L' ' || p.front() == L'"' || p.front() == L'\'')) {
         p.remove_prefix(1);
@@ -424,11 +443,11 @@ private:
     }
 
 public:
-    static std::unique_ptr<FsNode> scan(const std::wstring& target,
-                                        const ScanConfig& cfg,
-                                        ScanTelemetry& telemetry,
-                                        VolumeMetrics* volMetrics) {
-        CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    static FsNodePtr scan(const std::wstring& target,
+                          const ScanConfig& cfg,
+                          ScanTelemetry& telemetry,
+                          VolumeMetrics* volMetrics) {
+        ComScope com;
 
         // 1. Parse target "wpd:<selector>[\subpath]" or "此电脑\<dev>[\<subpath>]"
         std::wstring clean = target;
@@ -484,9 +503,11 @@ public:
         }
 
         if (isIndex) {
-            size_t idx = static_cast<size_t>(std::stoul(firstSeg));
-            if (idx < devices.size()) {
-                targetDev = &devices[idx];
+            int64_t parsedIdx = -1;
+            if (parseInt64Safe(wideToUtf8(firstSeg), parsedIdx) &&
+                parsedIdx >= 0 &&
+                static_cast<size_t>(parsedIdx) < devices.size()) {
+                targetDev = &devices[static_cast<size_t>(parsedIdx)];
                 subPath = remainingSegs;
             }
         } else if (!firstSeg.empty()) {
@@ -548,9 +569,9 @@ public:
         auto pObjKeys = WpdManager::makeObjectKeyCollection();
 
         // 3. Setup root node and arena
-        auto root = std::make_unique<FsNode>();
-        root->arena = std::make_unique<NodeArena>();
-        NodeArena& arena = *root->arena;
+        auto rootArena = std::make_unique<NodeArena>();
+        NodeArena& arena = *rootArena;
+        FsNode* root = arena.create<FsNode>();
 
         std::wstring rootDisplayName = L"[wpd:" + std::to_wstring(targetDev->index) + L"] " + targetDev->friendlyName;
         if (!subPath.empty()) {
@@ -583,7 +604,7 @@ public:
             // Whole device scan
             if (targetDev->storages.size() == 1) {
                 // If sole storage, start traversal directly from that storage to flatten unnecessary wrapper
-                queue.push_back({ targetDev->storages[0].objectId, root.get(), 0 });
+                queue.push_back({ targetDev->storages[0].objectId, root, 0 });
             } else if (targetDev->storages.size() > 1) {
                 // Multiple storages (e.g. Internal storage + SD Card) -> add each storage as a directory node
                 std::vector<FsNode*> storageNodes;
@@ -594,7 +615,7 @@ public:
                     stNode->name = std::wstring_view(sBuf, st.name.size());
                     stNode->logicalBytes = 0;
                     stNode->allocatedBytes = 0;
-                    stNode->parent = root.get();
+                    stNode->parent = root;
                     storageNodes.push_back(stNode);
                     telemetry.dirsCount.fetch_add(1, std::memory_order_relaxed);
                     queue.push_back({ st.objectId, stNode, 1 });
@@ -606,7 +627,7 @@ public:
                 }
             } else {
                 // Fallback: no probed storages, try starting from DEVICE object ID
-                queue.push_back({ WPD_DEVICE_OBJECT_ID, root.get(), 0 });
+                queue.push_back({ WPD_DEVICE_OBJECT_ID, root, 0 });
             }
         } else {
             // Specific subpath requested
@@ -765,7 +786,7 @@ public:
                 return nullptr;
             }
 
-            queue.push_back({ currentObj, root.get(), 0 });
+            queue.push_back({ currentObj, root, 0 });
         }
 
         // 5. Breadth-First-Search queue traversal
@@ -776,6 +797,10 @@ public:
             if (GetConsoleMode(hErr, &mode)) {
                 SetConsoleMode(hErr, mode | 0x0004 /* ENABLE_VIRTUAL_TERMINAL_PROCESSING */);
             }
+        } else if (!cfg.quietMode) {
+            std::fprintf(stderr, "[AllocSight] Connecting to portable device '%s' and starting scan...\n",
+                wideToUtf8(targetDev->friendlyName).c_str());
+            std::fflush(stderr);
         }
         auto lastTickerTime = std::chrono::steady_clock::now();
 
@@ -873,15 +898,26 @@ public:
                     CoTaskMemFree(objIds[k]);
                 }
 
-                if (isInteractive) {
+                if (!cfg.quietMode) {
                     auto now = std::chrono::steady_clock::now();
-                    if (std::chrono::duration_cast<std::chrono::milliseconds>(now - lastTickerTime).count() >= 120) {
-                        lastTickerTime = now;
-                        std::fprintf(stderr, "\r\x1b[2K[Scanning MTP: %llu files, %llu dirs | %s] ",
-                            static_cast<unsigned long long>(telemetry.filesCount.load(std::memory_order_relaxed)),
-                            static_cast<unsigned long long>(telemetry.dirsCount.load(std::memory_order_relaxed)),
-                            humanBytes(telemetry.logicalTotal.load(std::memory_order_relaxed)).c_str());
-                        std::fflush(stderr);
+                    if (isInteractive) {
+                        if (std::chrono::duration_cast<std::chrono::milliseconds>(now - lastTickerTime).count() >= 120) {
+                            lastTickerTime = now;
+                            std::fprintf(stderr, "\r\x1b[2K[Scanning MTP: %llu files, %llu dirs | %s] ",
+                                static_cast<unsigned long long>(telemetry.filesCount.load(std::memory_order_relaxed)),
+                                static_cast<unsigned long long>(telemetry.dirsCount.load(std::memory_order_relaxed)),
+                                humanBytes(telemetry.logicalTotal.load(std::memory_order_relaxed)).c_str());
+                            std::fflush(stderr);
+                        }
+                    } else {
+                        if (std::chrono::duration_cast<std::chrono::milliseconds>(now - lastTickerTime).count() >= 3000) {
+                            lastTickerTime = now;
+                            std::fprintf(stderr, "[AllocSight MTP Progress] %llu files, %llu dirs scanned | %s\n",
+                                static_cast<unsigned long long>(telemetry.filesCount.load(std::memory_order_relaxed)),
+                                static_cast<unsigned long long>(telemetry.dirsCount.load(std::memory_order_relaxed)),
+                                humanBytes(telemetry.logicalTotal.load(std::memory_order_relaxed)).c_str());
+                            std::fflush(stderr);
+                        }
                     }
                 }
             }
@@ -910,7 +946,7 @@ public:
 
         root->aggregateBottomUp();
         telemetry.threadsUsed = 1;
-        return root;
+        return FsNodePtr(root, FsNodeDeleter{std::move(rootArena)});
     }
 };
 

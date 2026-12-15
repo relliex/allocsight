@@ -9,12 +9,18 @@
 #ifndef _UNICODE
 #define _UNICODE
 #endif
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
 #include <windows.h>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <cerrno>
 #include <cstring>
 #include <cmath>
+#include <charconv>
+#include <type_traits>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -32,6 +38,26 @@ enum class EntryKind : uint8_t {
     Volume      = 1,
     Directory   = 2,
     RegularFile = 3
+};
+
+enum class NodeDiagTag : uint8_t {
+    None            = 0,
+    AndroidAppCache = 1,
+    AndroidAppData  = 2,
+    AndroidLeftover = 3
+};
+
+struct ScanSummary {
+    double   elapsedMs           = 0.0;
+    uint64_t filesCount          = 0;
+    uint64_t dirsCount           = 0;
+    uint64_t altStreamsCount     = 0;
+    uint64_t hardLinksDeduped    = 0;
+    int64_t  hardLinksBytesSaved = 0;
+    uint64_t accessErrors        = 0;
+    int      threadsUsed         = 1;
+    bool     backupPrivilege     = false;
+    bool     wasCancelled        = false;
 };
 
 inline std::string wideToUtf8(std::wstring_view wstr) {
@@ -74,6 +100,42 @@ inline std::string trimWhitespace(const std::string& s) {
     return s.substr(b, e - b);
 }
 
+inline bool parseInt64Safe(std::string_view sv, int64_t& out) {
+    while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\r' || sv.front() == '\n')) sv.remove_prefix(1);
+    while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t' || sv.back() == '\r' || sv.back() == '\n')) sv.remove_suffix(1);
+    if (sv.empty()) return false;
+    int64_t val = 0;
+    auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), val);
+    if (ec != std::errc{} || ptr != sv.data() + sv.size()) return false;
+    out = val;
+    return true;
+}
+
+inline bool parseNonNegDoubleSafe(std::string_view sv, double& out) {
+    if (sv.empty()) return false;
+    bool seenDigit = false;
+    bool seenDot = false;
+    for (char c : sv) {
+        if (c >= '0' && c <= '9') {
+            seenDigit = true;
+        } else if (c == '.' && !seenDot) {
+            seenDot = true;
+        } else {
+            return false;
+        }
+    }
+    if (!seenDigit) return false;
+    std::string tmp(sv);
+    errno = 0;
+    char* end = nullptr;
+    double val = std::strtod(tmp.c_str(), &end);
+    if (errno == ERANGE || end != tmp.c_str() + tmp.size() || !std::isfinite(val) || val < 0.0) {
+        return false;
+    }
+    out = val;
+    return true;
+}
+
 inline std::string escapeJson(const std::string& s) {
     std::string out;
     out.reserve(s.size() + 8);
@@ -99,11 +161,12 @@ inline std::string escapeJson(const std::string& s) {
     return out;
 }
 
-// Convert a Windows file path into a clickable file:/// URI (or wpd:/// for portable devices)
+// Convert a Windows file path into a clickable file:/// URI (or wpd:/// / adb:/// for non-local devices)
 inline std::string pathToFileUri(std::wstring_view winPath) {
     std::string utf8 = wideToUtf8(winPath);
     std::string uri;
     std::string_view sub = utf8;
+    bool isUnc = false;
     if (sub.rfind("wpd:", 0) == 0 || sub.rfind("WPD:", 0) == 0) {
         uri = "wpd:///";
         sub.remove_prefix(4);
@@ -113,11 +176,36 @@ inline std::string pathToFileUri(std::wstring_view winPath) {
         if (closeB != std::string_view::npos) {
             sub.remove_prefix(closeB + 1);
         }
+    } else if (sub.rfind("adb:", 0) == 0 || sub.rfind("ADB:", 0) == 0) {
+        uri = "adb:///";
+        sub.remove_prefix(4);
+    } else if (sub.rfind("Android:", 0) == 0) {
+        uri = "adb:///";
+        sub.remove_prefix(8);
+    } else if (sub.size() >= 2 && sub[0] == '\\' && sub[1] == '\\') {
+        if (sub.rfind("\\\\?\\UNC\\", 0) == 0) {
+            sub.remove_prefix(8);
+            uri = "file://";
+            isUnc = true;
+        } else if (sub.rfind("\\\\?\\", 0) == 0) {
+            sub.remove_prefix(4);
+            uri = "file:///";
+        } else {
+            sub.remove_prefix(2);
+            uri = "file://";
+            isUnc = true;
+        }
     } else {
         uri = "file:///";
     }
-    while (!sub.empty() && (sub.front() == '\\' || sub.front() == '/' || sub.front() == ' ')) {
-        sub.remove_prefix(1);
+    if (!isUnc) {
+        while (!sub.empty() && (sub.front() == '\\' || sub.front() == '/' || sub.front() == ' ')) {
+            sub.remove_prefix(1);
+        }
+    } else {
+        while (!sub.empty() && (sub.front() == '\\' || sub.front() == '/')) {
+            sub.remove_prefix(1);
+        }
     }
     uri.reserve(uri.size() + sub.size() + 16);
     for (size_t i = 0; i < sub.size(); ++i) {
@@ -210,7 +298,11 @@ struct VolumeMetrics {
 };
 
 inline std::wstring ensureLongPathPrefix(const std::wstring& p) {
-    if (p.rfind(L"\\\\?\\", 0) == 0) return p;
+    if (p.empty()) return p;
+    if (p.rfind(L"\\\\?\\", 0) == 0 || p.rfind(L"\\\\.\\", 0) == 0) return p;
+    if (p.size() >= 2 && p[0] == L'\\' && p[1] == L'\\') {
+        return L"\\\\?\\UNC\\" + p.substr(2);
+    }
     return L"\\\\?\\" + p;
 }
 
@@ -228,6 +320,7 @@ public:
     Chunk* head = nullptr;
     Chunk* current = nullptr;
     size_t totalBytes = 0;
+    size_t nextChunkBytes = 64 * 1024;
 
     NodeArena() = default;
     ~NodeArena() { reset(); }
@@ -236,10 +329,11 @@ public:
     NodeArena& operator=(const NodeArena&) = delete;
 
     NodeArena(NodeArena&& other) noexcept
-        : head(other.head), current(other.current), totalBytes(other.totalBytes) {
+        : head(other.head), current(other.current), totalBytes(other.totalBytes), nextChunkBytes(other.nextChunkBytes) {
         other.head = nullptr;
         other.current = nullptr;
         other.totalBytes = 0;
+        other.nextChunkBytes = 64 * 1024;
     }
 
     NodeArena& operator=(NodeArena&& other) noexcept {
@@ -248,9 +342,11 @@ public:
             head = other.head;
             current = other.current;
             totalBytes = other.totalBytes;
+            nextChunkBytes = other.nextChunkBytes;
             other.head = nullptr;
             other.current = nullptr;
             other.totalBytes = 0;
+            other.nextChunkBytes = 64 * 1024;
         }
         return *this;
     }
@@ -265,6 +361,7 @@ public:
         head = nullptr;
         current = nullptr;
         totalBytes = 0;
+        nextChunkBytes = 64 * 1024;
     }
 
     void mergeFrom(NodeArena&& other) {
@@ -281,27 +378,30 @@ public:
         other.head = nullptr;
         other.current = nullptr;
         other.totalBytes = 0;
+        other.nextChunkBytes = 64 * 1024;
     }
 
     void* allocate(size_t bytes, size_t alignment = 8) {
         if (!current) {
-            size_t cap = (std::max)(size_t(1024 * 1024), bytes + alignment);
+            size_t cap = (std::max)(nextChunkBytes, bytes + alignment);
             void* raw = ::operator new(sizeof(Chunk) + cap);
             Chunk* c = new (raw) Chunk();
             c->capacity = cap;
             head = c;
             current = c;
             totalBytes += (sizeof(Chunk) + cap);
+            nextChunkBytes = (std::min)(size_t(1024 * 1024), nextChunkBytes * 2);
         }
         size_t aligned = (current->used + alignment - 1) & ~(alignment - 1);
         if (aligned + bytes > current->capacity) {
-            size_t cap = (std::max)(size_t(1024 * 1024), bytes + alignment);
+            size_t cap = (std::max)(nextChunkBytes, bytes + alignment);
             void* raw = ::operator new(sizeof(Chunk) + cap);
             Chunk* newChunk = new (raw) Chunk();
             newChunk->capacity = cap;
             current->next = newChunk;
             current = newChunk;
             totalBytes += (sizeof(Chunk) + cap);
+            nextChunkBytes = (std::min)(size_t(1024 * 1024), nextChunkBytes * 2);
             aligned = 0;
         }
         void* ptr = current->data() + aligned;
@@ -337,42 +437,15 @@ private:
     FsNode** data_ = nullptr;
     uint32_t size_ = 0;
     uint32_t capacity_ = 0;
-    bool isHeap_ = false;
 
 public:
     NodeChildren() = default;
+    ~NodeChildren() = default;
 
-    ~NodeChildren() {
-        if (isHeap_ && data_) {
-            delete[] data_;
-        }
-    }
-
-    NodeChildren(const NodeChildren&) = delete;
-    NodeChildren& operator=(const NodeChildren&) = delete;
-
-    NodeChildren(NodeChildren&& other) noexcept
-        : data_(other.data_), size_(other.size_), capacity_(other.capacity_), isHeap_(other.isHeap_) {
-        other.data_ = nullptr;
-        other.size_ = 0;
-        other.capacity_ = 0;
-        other.isHeap_ = false;
-    }
-
-    NodeChildren& operator=(NodeChildren&& other) noexcept {
-        if (this != &other) {
-            if (isHeap_ && data_) delete[] data_;
-            data_ = other.data_;
-            size_ = other.size_;
-            capacity_ = other.capacity_;
-            isHeap_ = other.isHeap_;
-            other.data_ = nullptr;
-            other.size_ = 0;
-            other.capacity_ = 0;
-            other.isHeap_ = false;
-        }
-        return *this;
-    }
+    NodeChildren(const NodeChildren&) = default;
+    NodeChildren& operator=(const NodeChildren&) = default;
+    NodeChildren(NodeChildren&&) noexcept = default;
+    NodeChildren& operator=(NodeChildren&&) noexcept = default;
 
     FsNode** begin() { return data_; }
     FsNode** end() { return data_ + size_; }
@@ -384,29 +457,20 @@ public:
     FsNode* operator[](size_t i) const { return data_[i]; }
 
     void assignFromArena(FsNode** ptrs, uint32_t count) {
-        if (isHeap_ && data_) delete[] data_;
         data_ = ptrs;
         size_ = count;
         capacity_ = count;
-        isHeap_ = false;
     }
 
-    void reserve(size_t newCap) {
-        if (newCap <= capacity_) return;
-        FsNode** newData = new FsNode*[newCap];
-        if (size_ > 0 && data_) {
-            std::memcpy(newData, data_, size_ * sizeof(FsNode*));
-        }
-        if (isHeap_ && data_) delete[] data_;
-        data_ = newData;
-        capacity_ = static_cast<uint32_t>(newCap);
-        isHeap_ = true;
-    }
-
-    void push_back(FsNode* child) {
+    void push_back(FsNode* child, NodeArena& arena) {
         if (size_ >= capacity_) {
-            size_t nextCap = (capacity_ == 0) ? 4 : (capacity_ * 2);
-            reserve(nextCap);
+            size_t nextCap = (capacity_ == 0) ? 4 : (static_cast<size_t>(capacity_) * 2);
+            FsNode** newData = arena.allocNodePointers(nextCap);
+            if (size_ > 0 && data_) {
+                std::memcpy(newData, data_, size_ * sizeof(FsNode*));
+            }
+            data_ = newData;
+            capacity_ = static_cast<uint32_t>(nextCap);
         }
         data_[size_++] = child;
     }
@@ -416,6 +480,7 @@ struct FsNode {
     EntryKind kind = EntryKind::Directory;
     bool isAltStream       = false;
     bool isHardLink        = false;
+    NodeDiagTag diagTag    = NodeDiagTag::None;
     uint32_t winAttrs      = 0;
     std::wstring_view name;
     int64_t logicalBytes   = 0;
@@ -430,20 +495,14 @@ struct FsNode {
     int64_t volumeTotalBytes = 0;
     int64_t volumeFreeBytes  = 0;
 
-    std::unique_ptr<NodeArena> arena;
-
     bool isVolume() const { return kind == EntryKind::Volume; }
     bool isDirectory() const { return kind == EntryKind::Directory; }
     bool isFile() const { return kind == EntryKind::RegularFile; }
     bool isContainer() const { return kind == EntryKind::Volume || kind == EntryKind::Directory; }
 
-    void reserveChildren(size_t n) {
-        children.reserve(n);
-    }
-
-    FsNode* appendChild(FsNode* child) {
+    FsNode* appendChild(FsNode* child, NodeArena& arena) {
         child->parent = this;
-        children.push_back(child);
+        children.push_back(child, arena);
         return child;
     }
 
@@ -536,6 +595,29 @@ struct FsNode {
         }
     }
 };
+
+static_assert(std::is_trivially_destructible_v<FsNode>, "FsNode must remain trivially destructible for NodeArena");
+
+struct FsNodeDeleter {
+    mutable std::unique_ptr<NodeArena> arena;
+
+    void operator()(FsNode* p) const noexcept {
+        if (p) {
+            if (arena) {
+                arena.reset();
+            } else {
+                delete p;
+            }
+        }
+    }
+};
+
+using FsNodePtr = std::unique_ptr<FsNode, FsNodeDeleter>;
+
+inline FsNodePtr makeArenaTreeRoot(std::unique_ptr<NodeArena> arena, FsNode*& outRawRoot) {
+    outRawRoot = arena->create<FsNode>();
+    return FsNodePtr(outRawRoot, FsNodeDeleter{std::move(arena)});
+}
 
 inline bool tryAcquireBackupPrivilege() {
     HANDLE hToken = nullptr;

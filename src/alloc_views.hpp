@@ -6,6 +6,7 @@
 #include "alloc_types.hpp"
 #include "alloc_filter.hpp"
 #include "alloc_wpd.hpp"
+#include "alloc_adb.hpp"
 #include <iostream>
 #include <fstream>
 #include <unordered_set>
@@ -86,6 +87,8 @@ public:
             if (includeUnlocal) {
                 out << "  ],\n";
                 WpdManager::renderWpdDrivesJson(out);
+                out << ",\n";
+                AdbManager::renderAdbDrivesJson(out);
                 out << "}\n";
             } else {
                 out << "  ]\n}\n";
@@ -115,16 +118,36 @@ public:
 
         if (includeUnlocal) {
             WpdManager::renderWpdDrivesText(out);
+            AdbManager::renderAdbDrivesText(out);
         }
     }
 
+    static void emitTelemetryJson(const ScanSummary* summary, std::ostream& out, int indent = 2) {
+        if (!summary) return;
+        std::string pad(indent, ' ');
+        out << ",\n" << pad << "\"telemetry\": {\n"
+            << pad << "  \"version\": \"1.1.3\",\n"
+            << pad << "  \"elapsedMs\": " << std::fixed << std::setprecision(2) << summary->elapsedMs << ",\n"
+            << pad << "  \"filesCount\": " << summary->filesCount << ",\n"
+            << pad << "  \"dirsCount\": " << summary->dirsCount << ",\n"
+            << pad << "  \"altStreamsCount\": " << summary->altStreamsCount << ",\n"
+            << pad << "  \"hardLinksDeduped\": " << summary->hardLinksDeduped << ",\n"
+            << pad << "  \"hardLinksBytesSaved\": " << summary->hardLinksBytesSaved << ",\n"
+            << pad << "  \"accessErrors\": " << summary->accessErrors << ",\n"
+            << pad << "  \"threadsUsed\": " << summary->threadsUsed << ",\n"
+            << pad << "  \"backupPrivilege\": " << (summary->backupPrivilege ? "true" : "false") << ",\n"
+            << pad << "  \"wasCancelled\": " << (summary->wasCancelled ? "true" : "false") << "\n"
+            << pad << "}";
+    }
+
     // 1. Hierarchical proportional tree view
-    static void renderTree(const FsNode* root, const RenderOptions& opts, std::ostream& out = std::cout) {
+    static void renderTree(const FsNode* root, const RenderOptions& opts, std::ostream& out = std::cout, const ScanSummary* summary = nullptr) {
         if (!root) return;
         int64_t rootTotal = metricBytes(root, opts.useLogical);
         if (opts.jsonOutput) {
             out << "{\n";
-            emitNodeJson(root, 0, opts.maxDepth, opts.topLimit, opts.minBytes, opts.useLogical, rootTotal, 2, out, root->fullPath());
+            emitNodeJson(root, 0, opts, rootTotal, 2, out, root->fullPath());
+            emitTelemetryJson(summary, out, 2);
             out << "\n}\n";
             return;
         }
@@ -149,7 +172,7 @@ public:
     }
 
     // 2. Top-N largest files / directories
-    static void renderTop(const FsNode* root, const RenderOptions& opts, std::ostream& out = std::cout) {
+    static void renderTop(const FsNode* root, const RenderOptions& opts, std::ostream& out = std::cout, const ScanSummary* summary = nullptr) {
         if (!root) return;
         std::vector<const FsNode*> items;
         gatherNodes(root, items, opts.filesOnly, opts.dirsOnly, true);
@@ -176,6 +199,7 @@ public:
             for (size_t i = 0; i < items.size(); ++i) {
                 const auto* n = items[i];
                 double pct = static_cast<double>(metricBytes(n, opts.useLogical)) * 100.0 / static_cast<double>(rootTotal);
+                std::wstring fullP = n->fullPath();
                 out << "    {\"rank\": " << (i + 1)
                     << ", \"type\": \"" << (n->isHardLink ? "hardlink" : (n->isFile() ? "file" : "directory")) << "\""
                     << ", \"allocatedBytes\": " << n->allocatedBytes
@@ -183,10 +207,13 @@ public:
                     << ", \"allocatedFormatted\": \"" << humanBytes(n->allocatedBytes) << "\""
                     << ", \"percent\": " << std::fixed << std::setprecision(2) << pct
                     << ", \"modified\": \"" << formatDateYMD(n->modifiedAt) << "\""
-                    << ", \"path\": \"" << escapeJson(wideToUtf8(n->fullPath())) << "\"}"
+                    << ", \"path\": \"" << escapeJson(wideToUtf8(fullP)) << "\""
+                    << ", \"fileUri\": \"" << escapeJson(pathToFileUri(fullP)) << "\"}"
                     << (i + 1 < items.size() ? "," : "") << "\n";
             }
-            out << "  ]\n}\n";
+            out << "  ]";
+            emitTelemetryJson(summary, out, 2);
+            out << "\n}\n";
             return;
         }
 
@@ -210,7 +237,7 @@ public:
     }
 
     // 3. Breakdown by File Categories & Extensions
-    static void renderCategories(const FsNode* root, const QueryFilter& filter, const RenderOptions& opts, std::ostream& out = std::cout) {
+    static void renderCategories(const FsNode* root, const QueryFilter& filter, const RenderOptions& opts, std::ostream& out = std::cout, const ScanSummary* summary = nullptr) {
         if (!root) return;
         struct StatBucket {
             uint64_t count = 0;
@@ -276,7 +303,9 @@ public:
                     << "\", \"percent\": " << std::fixed << std::setprecision(2) << pct << "}"
                     << (i + 1 < sortedExts.size() ? "," : "") << "\n";
             }
-            out << "  ]\n}\n";
+            out << "  ]";
+            emitTelemetryJson(summary, out, 2);
+            out << "\n}\n";
             return;
         }
 
@@ -322,17 +351,41 @@ public:
             std::string segUtf8 = wideToUtf8(n->name);
             std::string segLow = asciiLower(segUtf8);
 
-            // Build set of sibling directory names when inspecting a container
+            // Build sibling directory set lazily only if an archive >= 50 MB is encountered
+            bool builtSiblings = false;
             std::unordered_set<std::string> siblingDirNames;
-            if (n->isContainer()) {
-                for (const auto& ch : n->children) {
-                    if (ch->isDirectory()) {
-                        siblingDirNames.insert(asciiLower(wideToUtf8(ch->name)));
+            auto getSiblingDirs = [&]() -> const std::unordered_set<std::string>& {
+                if (!builtSiblings) {
+                    builtSiblings = true;
+                    if (n->isContainer()) {
+                        for (const auto& ch : n->children) {
+                            if (ch->isDirectory()) {
+                                siblingDirNames.insert(asciiLower(wideToUtf8(ch->name)));
+                            }
+                        }
                     }
                 }
-            }
+                return siblingDirNames;
+            };
 
             if (n->isDirectory()) {
+                if (n->diagTag == NodeDiagTag::AndroidAppCache) {
+                    for (const auto& ch : n->children) {
+                        findings.push_back({"android_app_cache", "SAFE", "Application clearable runtime cache", ch});
+                    }
+                    return;
+                }
+                if (n->diagTag == NodeDiagTag::AndroidLeftover) {
+                    for (const auto& ch : n->children) {
+                        findings.push_back({"android_junk_logs", "SAFE", "Detected leftover installer or debug trace file", ch});
+                    }
+                    return;
+                }
+                if (n->diagTag == NodeDiagTag::AndroidAppData) {
+                    if (n->allocatedBytes >= 500LL * 1024 * 1024) {
+                        findings.push_back({"android_app_data_hog", "REVIEW", "Large app private data (chat records, offline media, local database)", n});
+                    }
+                }
                 if (segLow == "$recycle.bin" || segLow == "recycler") {
                     if (n->allocatedBytes > 0) {
                         findings.push_back({"recycle_bin", "SAFE", "Windows Recycle Bin contents", n});
@@ -399,6 +452,14 @@ public:
             // Inspect child files (including sibling-extracted archive detection)
             for (const auto& c : n->children) {
                 if (c->isFile()) {
+                    if (c->diagTag == NodeDiagTag::AndroidAppCache) {
+                        findings.push_back({"android_app_cache", "SAFE", "Android application clearable runtime cache", c});
+                        continue;
+                    }
+                    if (c->diagTag == NodeDiagTag::AndroidLeftover) {
+                        findings.push_back({"android_junk_logs", "SAFE", "Detected leftover installer or debug trace file", c});
+                        continue;
+                    }
                     if (c->allocatedBytes < 10LL * 1024 * 1024) continue;
                     std::string fLow = asciiLower(wideToUtf8(c->name));
 
@@ -420,7 +481,7 @@ public:
                     }
 
                     std::string stem = stripArchiveExt(fLow);
-                    if (!stem.empty() && c->allocatedBytes >= 50LL * 1024 * 1024 && siblingDirNames.count(stem) > 0) {
+                    if (!stem.empty() && c->allocatedBytes >= 50LL * 1024 * 1024 && getSiblingDirs().count(stem) > 0) {
                         findings.push_back({"already_extracted_archive", "REVIEW", "Archive already extracted to sibling folder '" + stem + "'", c});
                         continue;
                     }
@@ -463,7 +524,7 @@ public:
     }
 
     // 4. Smart Space Cleanup Diagnostic Analyzer
-    static void renderAnalyze(const FsNode* root, const RenderOptions& opts, std::ostream& out = std::cout) {
+    static void renderAnalyze(const FsNode* root, const RenderOptions& opts, std::ostream& out = std::cout, const ScanSummary* summary = nullptr) {
         if (!root) return;
         auto findings = collectDiagnosticCandidates(root);
 
@@ -497,7 +558,9 @@ public:
                     << "\", \"fileUri\": \"" << escapeJson(pathToFileUri(fullP)) << "\"}"
                     << (i + 1 < limit ? "," : "") << "\n";
             }
-            out << "  ]\n}\n";
+            out << "  ]";
+            emitTelemetryJson(summary, out, 2);
+            out << "\n}\n";
             return;
         }
 
@@ -507,6 +570,14 @@ public:
         out << " Safe-to-Clean Estimate  : " << humanBytes(safeSum) << "\n";
         out << " Review-Needed Estimate  : " << humanBytes(reviewSum) << "\n";
         out << "================================================================================\n";
+
+        if (root->isVolume() && root->volumeTotalBytes > 0) {
+            int64_t totalCap = root->volumeTotalBytes;
+            int64_t freeSpc = root->volumeFreeBytes;
+            int64_t pctFree = (totalCap > 0) ? (freeSpc * 100 / totalCap) : 0;
+            out << " Volume Capacity         : " << humanBytes(totalCap)
+                << " | Free: " << humanBytes(freeSpc) << " (" << pctFree << "% free)\n";
+        }
         if (findings.empty()) {
             out << " No cleanup candidates exceeding thresholds were found in this path.\n";
             return;
@@ -613,7 +684,7 @@ private:
         int64_t rootTotal,
         std::ostream& out
     ) {
-        if (opts.maxDepth > 0 && curDepth > opts.maxDepth) return;
+        if (opts.maxDepth >= 0 && curDepth > opts.maxDepth) return;
 
         std::vector<const FsNode*> sorted;
         for (const auto& c : parent->children) {
@@ -656,17 +727,14 @@ private:
     static void emitNodeJson(
         const FsNode* n,
         int curDepth,
-        int maxDepth,
-        int topLimit,
-        int64_t minBytes,
-        bool useLogical,
+        const RenderOptions& opts,
         int64_t rootTotal,
         int indent,
         std::ostream& out,
         const std::wstring& currentFullPath = L""
     ) {
         std::string pad(indent, ' ');
-        int64_t sz = metricBytes(n, useLogical);
+        int64_t sz = metricBytes(n, opts.useLogical);
         double pct = (rootTotal > 0) ? (static_cast<double>(sz) * 100.0 / static_cast<double>(rootTotal)) : 0.0;
         std::wstring fullP = currentFullPath.empty() ? n->fullPath() : currentFullPath;
         out << pad << "\"name\": \"" << escapeJson(wideToUtf8(n->name)) << "\",\n"
@@ -678,17 +746,18 @@ private:
             << pad << "\"allocatedFormatted\": \"" << humanBytes(n->allocatedBytes) << "\",\n"
             << pad << "\"percent\": " << std::fixed << std::setprecision(2) << pct;
 
-        if (n->isContainer() && (maxDepth < 0 || curDepth < maxDepth) && !n->children.empty()) {
+        if (n->isContainer() && (opts.maxDepth < 0 || curDepth < opts.maxDepth) && !n->children.empty()) {
             std::vector<const FsNode*> sorted;
             for (const auto& c : n->children) {
-                if (metricBytes(c, useLogical) >= minBytes) {
+                if (opts.dirsOnly && !c->isContainer()) continue;
+                if (metricBytes(c, opts.useLogical) >= opts.minBytes) {
                     sorted.push_back(c);
                 }
             }
             std::sort(sorted.begin(), sorted.end(), [&](const FsNode* a, const FsNode* b) {
-                return metricBytes(a, useLogical) > metricBytes(b, useLogical);
+                return metricBytes(a, opts.useLogical) > metricBytes(b, opts.useLogical);
             });
-            if (topLimit > 0 && static_cast<int>(sorted.size()) > topLimit) sorted.resize(topLimit);
+            if (opts.topLimit > 0 && static_cast<int>(sorted.size()) > opts.topLimit) sorted.resize(opts.topLimit);
 
             if (!sorted.empty()) {
                 out << ",\n" << pad << "\"children\": [\n";
@@ -697,7 +766,7 @@ private:
                     std::wstring childPath = (fullP.empty() || fullP.back() == L'\\')
                         ? (fullP + std::wstring(sorted[i]->name))
                         : (fullP + L"\\" + std::wstring(sorted[i]->name));
-                    emitNodeJson(sorted[i], curDepth + 1, maxDepth, topLimit, minBytes, useLogical, rootTotal, indent + 4, out, childPath);
+                    emitNodeJson(sorted[i], curDepth + 1, opts, rootTotal, indent + 4, out, childPath);
                     out << "\n" << pad << "  }" << (i + 1 < sorted.size() ? "," : "") << "\n";
                 }
                 out << pad << "]";
