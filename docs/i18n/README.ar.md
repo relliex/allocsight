@@ -130,12 +130,6 @@
 - **CLI متعدد المنصات (Linux/macOS/Windows) + TUI / Web UI**: اختر **[dua](https://github.com/Byron/dua-cli)** أو **[gdu](https://github.com/dundee/gdu)** أو **[dust](https://github.com/bootandy/dust)**.
 - **CLI لنظام Windows + Android بلا خدمة خلفية لوكلاء الذكاء الاصطناعي والتنظيف الآمن**: اختر **AllocSight**.
 
-### 4. أهداف التحسين القادمة المستلهمة من النظراء (`v1.3.0+`)
-
-1. **تسريع قراءة `$MFT` على البارد**: التحول إلى DMA غير متزامن مزدوج التخزين المؤقت (`OVERLAPPED`) مع `FILE_FLAG_NO_BUFFERING` اختياري لخفض المسح البارد نحو `< 2.0 s`.
-2. **حساب دقيق للملفات المقيمة داخل MFT (`0 B` عناقيد خارجية)**: قراءة `FILE_FULL_DIR_INFORMATION::AllocationSize` واحترام `nonRes == 0` في `$MFT` لمطابقة مستكشف ويندوز و WizTree.
-3. **ذاكرة تغيّرات اختيارية عبر سجل USN / لقطات** (مستوحاة من `Everything` و `gdu --db`).
-
 ### دليل طوبولوجيا التزامن للوكلاء المتعددين
 
 1. **الأقراص الفيزيائية**: افحص الأقسام على *أقراص فيزيائية مختلفة* بالتوازي (`Get-Partition | Select DiskNumber, DriveLetter`).

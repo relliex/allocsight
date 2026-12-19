@@ -130,12 +130,6 @@ Todas las 16 pruebas se ejecutaron **en el mismo volumen NTFS (4 KB), en la mism
 - **CLI multiplataforma (Linux/macOS/Windows) + TUI / Web UI**: Elija **[dua](https://github.com/Byron/dua-cli)**, **[gdu](https://github.com/dundee/gdu)** o **[dust](https://github.com/bootandy/dust)**.
 - **CLI Windows + Android sin demonio para agentes IA y limpieza segura**: Elija **AllocSight** (NT relativo, `$MFT`/UAC, ADB/MTP y `[SAFE]`/`[REVIEW]`/`[PROTECTED]`).
 
-### 4. Objetivos de Optimización Inspirados en Nuestros Pares (`v1.3.0+`)
-
-1. **Lectura `$MFT` en frío más rápida**: Migrar a DMA asíncrono `OVERLAPPED` con doble búfer y `FILE_FLAG_NO_BUFFERING` opcional para acercar el escaneo frío a `< 2,0 s`.
-2. **Contabilidad exacta de archivos residentes en MFT (`0 B` de clústeres externos)**: Alinear aún más el cómputo con Windows Explorer / WizTree leyendo `FILE_FULL_DIR_INFORMATION::AllocationSize` y respetando registros residentes `nonRes == 0`.
-3. **Caché incremental opcional vía USN Journal / instantáneas** (inspirado en `Everything` y `gdu --db`).
-
 ### Guía de Topología Multiagente y Multidisco
 
 1. **SSD Físico Compartido**: Escanee en paralelo solo particiones en *discos físicos distintos* (`Get-Partition | Select DiskNumber, DriveLetter`).

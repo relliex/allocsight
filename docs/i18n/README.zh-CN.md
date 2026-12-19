@@ -136,14 +136,6 @@
 | **跨平台（Linux / macOS / Windows）或终端交互式 TUI 清理** | **[dua](https://github.com/Byron/dua-cli)**、**[gdu](https://github.com/dundee/gdu)** 或 **[dust](https://github.com/bootandy/dust)** | AllocSight 仅面向 Windows（+ 连接的 Android）；`dua` 与 `gdu` 全平台通用且自带 TUI / Web UI / 火焰图，在 Windows 上同样极快。 |
 | **面向 AI Agent / 自动化的零常驻 Windows + 手机精准空间清理** | **AllocSight** | 集合 NT 相对句柄、UAC 提权 `$MFT`、物理簇/CompactOS/硬链接精准计量、Android ADB/MTP 双模式与 `[SAFE]`/`[REVIEW]`/`[PROTECTED]` JSON 护栏。 |
 
-### 4. 从同行身上学到的事与下一代优化目标（Roadmap）
-
-把 `WizTree`、`Everything`、`dua`、`gdu`、`diskus` 纳入同台实测后，我们明确了 `v1.3.0+` 的三项重点赶超方向：
-
-1. **攻克冷缓存原始 `$MFT` 耗时**：当前 `MftScanner` 采用同步 `FILE_FLAG_SEQUENTIAL_SCAN`（冷读+UAC 约 `4.96 s`），后续拟改用双缓冲异步 `OVERLAPPED` DMA + 可选 `FILE_FLAG_NO_BUFFERING`，在不污染系统页缓存的前提下将冷扫时间压向 `< 2.0 s`。
-2. **对齐 NTFS MFT 常驻小文件（`0 B` 外部簇）**：通过对比 `WizTree` 与 `diskus` 我们注意到，NTFS 中小于约 `700 B` 的小文件直接内联在 1 KB MFT 记录内，不占用额外 4 KB 数据簇；后续将直接读取 `FILE_FULL_DIR_INFORMATION::AllocationSize` 并在 `$MFT` 引擎中支持与资源管理器 / WizTree 完全一致的常驻文件计量口径。
-3. **可选 USN 日志 / 快照增量缓存**：借鉴 `Everything` 与 `gdu --db`，探索无后台常驻进程的轻量级增量快照机制，让 AI Agent 的二次复扫压缩至 100 ms 内。
-
 ### 多 Agent 与多盘高并发扫描拓扑指南
 
 1. **物理 SSD 共宿主隔离**：优先并发扫描位于*不同物理磁盘*上的分区（`Get-Partition | Select DiskNumber, DriveLetter`），同一物理盘上的分区建议串行扫描，避免打满 NVMe 队列。

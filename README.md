@@ -136,14 +136,6 @@ Our goal is not to claim AllocSight is the best tool for every job, but to give 
 | **Cross-platform (Linux / macOS / Windows) CLI + interactive TUI** | **[dua](https://github.com/Byron/dua-cli)**, **[gdu](https://github.com/dundee/gdu)**, or **[dust](https://github.com/bootandy/dust)** | AllocSight is Windows-only (+ connected Android); `dua` and `gdu` run everywhere with rich TUI/Web UI/flamegraphs and near-native Windows speed. |
 | **Zero-daemon Windows + Android CLI built for AI agents & safe cleanup** | **AllocSight** | Combines NT relative handles, UAC-relayed `$MFT`, physical cluster/CompactOS/hardlink accounting, Android ADB/MTP, and `[SAFE]`/`[REVIEW]`/`[PROTECTED]` JSON guardrails. |
 
-### 4. Engineering Takeaways & Future Optimization Targets
-
-Benchmarking directly against `WizTree`, `Everything`, `dua`, `gdu`, and `diskus` highlighted three concrete optimization targets for upcoming releases (`v1.3.0+`):
-
-1. **Faster Cold-Cache Raw `$MFT` Reads**: Switch `MftScanner` from synchronous `FILE_FLAG_SEQUENTIAL_SCAN` reads (`~4.96 s` cold + UAC) to double-buffered async `OVERLAPPED` DMA with optional `FILE_FLAG_NO_BUFFERING`, pushing cold scans toward `< 2.0 s` without polluting the Windows page cache.
-2. **Exact NTFS MFT-Resident File Accounting (`0 B` external clusters)**: Small NTFS files (`< ~700 B`) reside inside the 1 KB MFT record itself; Windows Explorer, `WizTree`, and `diskus` account for resident storage differently from full 4 KB cluster rounding. Reading `FILE_FULL_DIR_INFORMATION::AllocationSize` directly and offering exact resident-file accounting in `$MFT` will further sharpen parity with Explorer/WizTree.
-3. **Opt-In USN Journal / Snapshot Delta Cache**: Inspired by `Everything` and `gdu --db`, an optional snapshot/USN delta cache would allow sub-100 ms repeat audits for AI agents without running a background daemon.
-
 ### Multi-Agent & Multi-Drive Concurrency Guide
 
 When autonomous AI agent swarms scan multiple drive partitions concurrently:

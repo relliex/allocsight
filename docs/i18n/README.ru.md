@@ -130,12 +130,6 @@
 - **Кроссплатформенный CLI (Linux/macOS/Windows) + TUI / Web UI**: Выбирайте **[dua](https://github.com/Byron/dua-cli)**, **[gdu](https://github.com/dundee/gdu)** или **[dust](https://github.com/bootandy/dust)**.
 - **CLI для Windows + Android без демона под ИИ-агентов и безопасную очистку**: Выбирайте **AllocSight** (NT-дескрипторы, `$MFT`/UAC, ADB/MTP и барьеры `[SAFE]`/`[REVIEW]`/`[PROTECTED]`).
 
-### 4. Цели оптимизации по итогам сравнения (`v1.3.0+`)
-
-1. **Ускорение холодного чтения `$MFT`**: Переход на асинхронный двойной буфер `OVERLAPPED` DMA с опциональным `FILE_FLAG_NO_BUFFERING` для снижения холодного прохода к `< 2,0 с`.
-2. **Точный учёт MFT-резидентных файлов (`0 Б` внешних кластеров)**: Чтение `FILE_FULL_DIR_INFORMATION::AllocationSize` и учёт `nonRes == 0` в `$MFT` для полного совпадения с Проводником Windows и WizTree.
-3. **Опциональный кэш изменений USN Journal / снимков** (по мотивам `Everything` и `gdu --db`).
-
 ### Руководство по топологии многоагентного сканирования
 
 1. **Общий физический SSD**: Сканируйте параллельно только разделы на *разных физических дисках* (`Get-Partition | Select DiskNumber, DriveLetter`).
