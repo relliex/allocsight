@@ -76,49 +76,71 @@ Le code source est organisé sous forme de pipeline modulaire d'en-têtes C++17 
 
 ---
 
-## Benchmarks de Performance : AllocSight face aux Méthodes d'Analyse IA
+## Benchmarks de Performance
 
-Sur un ensemble de test déterministe de **100 000 fichiers répartis dans 1 101 répertoires** sur un volume NTFS avec clusters de 4 Ko (512 octets par fichier : **48,8 Mo logiques contre 390,6 Mo d'allocation physique réelle**), les mesures ont été effectuées sous **Windows 11 x64 NVMe SSD (12C/16T)** avec cache chaud (médiane de 5 exécutions pour les outils rapides, 2–3 pour les scripts ; reproductible via [`benchmarks/run_benchmark.ps1`](../../benchmarks/run_benchmark.ps1)) :
+> **Pairs Open-Source, Industrie et Compromis Honnêtes**
 
-![AllocSight Benchmark Comparison](assets/fr/benchmark.png?v=1.2.0)
+Comparer un binaire C++ natif uniquement à des scripts crée une illusion de supériorité. Pour offrir une transparence totale et laisser aux utilisateurs la liberté de choisir le meilleur outil, nous avons confronté AllocSight directement aux **meilleurs analyseurs CLI open-source** (`dua`, `gdu`, `erdtree`, `diskus`, `pdu`, `dust`, plus `fd` comme référence pure de parcours), à **Microsoft Sysinternals `du64`** et aux **leaders Windows `$MFT` / index résident** (`WizTree`, `Everything`).
 
-| Outil / Méthode d'exécution | Latence Mesurée | Débit de Traitement | Vitesse Relative | Allocation Physique (390,6 Mo) | Export JSON Structuré | Sécurité Boucles & Cloud Recall |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **AllocSight v1.2.0 (`-t 16`)** | **62,9 ms** *(45,2 ms scan)* | **1 589 825 fichiers/s** | **1,00x (Base)** | **Exacte (Double Physique + Logique)** | **Natif (`file:///` + `telemetry`)** | **Contrôle noyau + Cloud Recall 0 o** |
-| **AllocSight v1.2.0 (`-t 4`)** | **82,6 ms** | **1 210 654 fichiers/s** | 1,31x plus lent | **Exacte (Double Physique + Logique)** | **Natif (`file:///` + `telemetry`)** | **Contrôle noyau + Cloud Recall 0 o** |
-| **AllocSight v1.2.0 (`-t 2`)** | **130,5 ms** | 766 284 fichiers/s | 2,07x plus lent | **Exacte (Double Physique + Logique)** | **Natif (`file:///` + `telemetry`)** | **Contrôle noyau + Cloud Recall 0 o** |
-| **Robocopy (`/L /S /BYTES /MT:16`)** | **188,8 ms** | 529 661 fichiers/s | 3,00x plus lent | Logique uniquement (48,8 Mo) | Non (Résumé texte brut) | Parcours standard intégré |
-| **PowerShell 7.6 (`.NET EnumerateFiles`)** | **199,4 ms** | 501 505 fichiers/s | 3,17x plus lent | Logique uniquement (48,8 Mo) | Non (Script requis) | Échec sur refus d'accès sans gestion d'erreur |
-| **AllocSight v1.2.0 (`-t 1`)** | **201,6 ms** | 496 032 fichiers/s | 3,21x plus lent | **Exacte (Double Physique + Logique)** | **Natif (`file:///` + `telemetry`)** | **Contrôle noyau + Cloud Recall 0 o** |
-| **Python 3.13.3 (`os.scandir` + stat en cache)** | **330,9 ms** | 302 206 fichiers/s | 5,26x plus lent | Logique uniquement (48,8 Mo) | Script requis | Monothread limité par le GIL |
-| **CMD (`cmd.exe /c dir /s /a /-c`)** | **981,0 ms** | 101 937 fichiers/s | 15,60x plus lent | Logique uniquement (48,8 Mo) | Non (Surcharge la fenêtre de contexte) | Vulnérable aux chemins profonds |
-| **PowerShell 7.6 (`Get-ChildItem -Recurse`)** | **1 557,5 ms** | 64 205 fichiers/s | 24,76x plus lent | Logique uniquement (48,8 Mo) | Non (Surcharge mémoire `FileInfo`) | Traverse les jonctions par défaut |
-| **Python 3.13.3 (`os.walk` + `os.path.getsize`)** | **12 199,2 ms** | 8 197 fichiers/s | 193,95x plus lent | Logique uniquement (48,8 Mo) | Script requis | 100 000 appels `GetFileAttributesExW` |
-| **Node.js v24.19 (`fs.readdirSync` + stat)** | **12 291,1 ms** | 8 136 fichiers/s | 195,41x plus lent | Logique uniquement (48,8 Mo) | Script requis | `Dirent` sans taille : 100k appels stat |
+### 1. Benchmark Sous-Arbre (100 000 Fichiers NTFS, Sans Admin, Même Volume)
 
-> **Tests de Charge sur Volumes Multi-Millions de Fichiers & Mobile (Anonymisés)** :
-> - **Grand volume NTFS (~2,75M fichiers, ~333k répertoires, cache chaud)** : En v1.2.0, le mode sans administrateur `win32-nt` a réduit `tree` de **14,02 s -> 7,54 s (1,86x plus rapide)**, accéléré `top`/`categories`/`analyze` de **1,98x–2,09x** et exécuté `--hardlinks` en **7,27 s** sans appel supplémentaire à `CreateFileW` ; le mode Administrateur `$MFT` brut (`--admin`) a terminé en **4,96 s (2,83x plus rapide)** avec `accessErrors = 0`.
-> - **Smartphone Android (~56k fichiers `/sdcard` + partitions `/data` complètes)** : Le mode ADB sans fil a audité 100 % du stockage (`Android/data`, `/data/data`, `/data/app` et caches effaçables) en **24,05 s** (`accessErrors = 0`) ; le mode MTP sans ADB a atteint des requêtes de propriétés **5,4x plus rapides** que `GetValues` unitaire et **2,3x plus rapides** en mode `fast-5key`.
+Les 16 tests ont été exécutés **sur le même volume NTFS (4 Ko), dans la même session et avec redirection native `> NUL`** sous **Windows 11 x64 NVMe SSD (12C/16T)** en cache chaud (médiane de 5 essais pour `< 1 s`, 2–3 pour `> 1 s` ; reproductible via [`benchmarks/run_benchmark.ps1`](../../benchmarks/run_benchmark.ps1)) :
 
-### Scalabilité Multi-Cœur et Simulation d'Appareils Anciens (1 ~ 16 Cœurs CPU)
+![AllocSight Benchmark Comparison](assets/fr/benchmark.png?v=1.2.0-peers)
 
-Pour contrôler précisément la charge sur du matériel modeste ou allouer un budget multi-agents, utilisez `-t <N>` :
+| Outil / Projet | Licence / Lang. | Latence | Débit | Ratio | Multiplateforme | Forces et Compromis |
+| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| **AllocSight v1.2.0 (`-t 16`)** | MIT / C++17 | **61,0 ms** | **1 638 675 /s** | **1,00x (Base)** | Windows (+Android) | Descripteurs relatifs NT + clusters 4 Ko + JSON + nettoyage IA 3 niveaux |
+| **[`dua` v3.2.0](https://github.com/Byron/dua-cli)** (`aggregate`) | MIT / Rust | **77,4 ms** | **1 291 601 /s** | **1,27x** | **Win / Linux / macOS** | **Bat AllocSight `-t 4`** ; TUI interactif (`dua i`), flamegraphs SVG, instantanés |
+| **AllocSight v1.2.0 (`-t 4`)** | MIT / C++17 | **80,1 ms** | **1 248 995 /s** | 1,31x | Windows (+Android) | Budget 4 threads pour agents IA laissant 12 cœurs logiques libres |
+| **[`fd` v10.5.2](https://github.com/sharkdp/fd)** *(réf. parcours)* | MIT / Rust | **89,4 ms** | **1 118 750 /s** | 1,47x | **Win / Linux / macOS** | Référence pure de parcours parallèle (`ignore` ; sans somme de taille) |
+| **[`gdu` v6.0.0](https://github.com/dundee/gdu)** (`-n -p -c`) | MIT / Go | **127,9 ms** | **782 048 /s** | 2,10x | **Win / Linux / macOS** | TUI interactif, **Web UI** intégrée, cache SQLite/BadgerDB, lecture d'archives |
+| **Robocopy** (`/MT:16 /NFL /NDL`) | Natif Windows | **165,1 ms** | 605 764 /s | 2,71x | Windows | Zéro installation ; résumé texte brut, octets logiques seuls |
+| **PowerShell 7.6** (`.NET EnumFiles`) | MIT / .NET | **165,7 ms** | 603 413 /s | 2,72x | Multiplateforme | Itérateur rapide ; octets logiques seuls |
+| **AllocSight v1.2.0 (`-t 1`)** | MIT / C++17 | **170,1 ms** | 587 923 /s | 2,79x | Windows (+Android) | Mode monothread ; au coude-à-coude avec Robocopy MT:16 et .NET |
+| **Python 3.13** (`os.scandir`) | PSF / Python | **261,1 ms** | 382 980 /s | 4,28x | Multiplateforme | Limité par le GIL ; `DirEntry.stat` en cache |
+| **[`erdtree` v3.1.2](https://github.com/solidiquis/erdtree)** (`logical`) | MIT / Rust | **262,7 ms** | 380 734 /s | 4,31x | **Win / Linux / macOS** | Arbre coloré et `.gitignore` *(mode physique Win : 23,3 s)* |
+| **Node.js v24** (`fs.readdir+stat`) | MIT / JS | **1 001,5 ms** | 99 850 /s | 16,42x | Multiplateforme | Même volume non système (sans pénalité Defender `C:\`) |
+| **[`diskus` v0.9.0](https://github.com/sharkdp/diskus)** | MIT / Rust | **1 558,0 ms** | 64 185 /s | 25,54x | **Win / Linux / macOS** | Minimaliste `du -sh` ; requête Win32 par fichier (très rapide sur Linux) |
+| **[`pdu` v0.24.1](https://github.com/KSXGitHub/parallel-disk-usage)** | Apache-2.0 / Rust | **1 566,8 ms** | 63 822 /s | 25,69x | **Win / Linux / macOS** | Graphique ASCII et JSON ; coût métadonnées par fichier sous Windows |
+| **[`dust` v1.2.8](https://github.com/bootandy/dust)** | Apache-2.0 / Rust | **1 573,7 ms** | 63 544 /s | 25,80x | **Win / Linux / macOS** | Arbre visuel très apprécié ; excelle sur Linux/macOS |
+| **PowerShell 7.6** (`Get-ChildItem`) | MIT / .NET | **2 399,5 ms** | 41 675 /s | 39,34x | Multiplateforme | Surcoût lourd d'objets `FileInfo` |
+| **Sysinternals `du64`** (`-q`) | Microsoft | **17 687,2 ms** | 5 654 /s | 289,95x | Windows | CLI officiel Win32 monothread + requête par fichier |
 
-| Profil Matériel / Configuration Threads | Cœurs CPU Actifs | Latence (100k Fichiers) | Débit de Traitement | Accélération Relative | Avantage face aux Outils de Script Classiques |
-| :--- | :---: | :---: | :---: | :---: | :--- |
-| **AllocSight (`-t 1`)** | **1 Thread** (VM monocœur / ancien PC) | **201,6 ms** | 496 032 fichiers/s | 1,00x | **1,6x plus rapide que Python `os.scandir`, 7,7x que `Get-ChildItem` et 60x que Node.js/`os.walk`** |
-| **AllocSight (`-t 2`)** | **2 Threads** (Portable double-cœur / basse conso) | **130,5 ms** | 766 284 fichiers/s | 1,54x plus rapide | **1,4x plus rapide que Robocopy (`/MT:16`) et 2,5x plus rapide que Python `os.scandir`** |
-| **AllocSight (`-t 4`)** | **4 Threads** (PC bureautique / budget 4 agents) | **82,6 ms** | **1 210 654 fichiers/s** | **2,44x plus rapide** | **2,3x plus rapide que Robocopy `/MT:16` tout en préservant 12 threads libres** |
-| **AllocSight v1.2.0 (`-t 16`)** | **16 Threads** (CPU multicœur moderne) | **62,9 ms** | **1 589 825 fichiers/s** | **3,21x plus rapide** | **Descripteurs relatifs `NtOpenFile` + `NtQueryDirectoryFile` + `NodeArena` (`64Ko–1Mo`) + `FsNode` (`104 o`)** |
+### 2. Confrontation sur Volume Complet (~2,75M Fichiers, ~333k Dossiers, Anonymisé)
 
-### Guide de Topologie et d'Exécution Concurrente Multi-Agents et Multi-Disques
+| Outil / Moteur | Niveau d'Accès | Latence (~2,75M Fichiers) | Notes et Compromis |
+| :--- | :---: | :---: | :--- |
+| **[`Everything`](https://www.voidtools.com/)** *(réf. architecture)* | Service résident (`$MFT` + USN) | **< 0,05 s** *(requête)* | Index RAM permanent ; imbattable pour la recherche instantanée sur bureau |
+| **AllocSight v1.2.0 (`--admin`)** | `$MFT` NTFS brut (`SEQUENTIAL_SCAN`) | **2,04 s** *(chaud)* / **~4,96 s** *(froid+UAC)* | CLI sans démon (`1,95 s` interne chaud, `accessErrors = 0`), JSON & nettoyage 3 niveaux |
+| **[`WizTree` v4.35](https://diskanalyzer.com/)** (`/admin=1`) | `$MFT` NTFS brut (`/exportmaxdepth=2`) | **4,77 s** *(constant)* | Roi du Treemap visuel Windows + export CLI CSV (gratuit usage perso) |
+| **AllocSight v1.2.0 (`--non-admin`)** | Descripteurs relatifs NT (`-t 16`) | **7,63 s** | Sans UAC ; arbre complet en mémoire (`--hardlinks` : `7,27 s`) |
+| **[`fd` v10.5.2](https://github.com/sharkdp/fd)** (`--unrestricted`) | Rust `ignore` (`> NUL`) | **8,38 s** | Référence de parcours parallèle pur |
+| **[`dua` v3.2.0](https://github.com/Byron/dua-cli)** (`aggregate`) | Rust `jwalk`/rayon | **8,78 s** | À seulement **15%** d'AllocSight sans admin, multiplateforme + TUI |
+| **[`gdu` v6.0.0](https://github.com/dundee/gdu)** (`-n -p -c`) | Go goroutines | **9,89 s** | Multiplateforme avec TUI, Web UI et cache DB |
+| **Robocopy** (`/MT:16 /NFL /NDL`) | Natif Windows | **28,34 s** | Résumé texte brut seul |
+| **[`erdtree` v3.1.2](https://github.com/solidiquis/erdtree)** (`logical`) | Arbre Rust | **33,44 s** | Vue d'arbre colorée riche |
 
-Lorsqu'un essaim d'agents IA inspecte simultanément plusieurs partitions, quatre facteurs clés régissent les performances :
+> **Validation Android (~56k fichiers `/sdcard` + `/data` complet, Anonymisé)** : ADB sans fil a audité 100 % du stockage en **24,05 s** (`accessErrors = 0`) ; MTP sans ADB a accéléré les requêtes groupées de **5,4x** et le mode `fast-5key` de **2,3x**.
 
-1. **Co-localisation sur le Même SSD Physique** : Parallélisez uniquement des partitions sur des *disques physiques distincts* (`Get-Partition | Select DiskNumber, DriveLetter`) et enchaînez séquentiellement celles d'un même NVMe.
-2. **Budget de Threads CPU** : Spécifiez `-t <cœurs / agents>` (ex. `allocsight tree C:\ -t 4 -q` avec 4 agents sur 16 cœurs) pour réduire jusqu'à 70 % la commutation de contexte.
-3. **Asymétrie du Nombre de Fichiers** : Un écart de durée entre volumes reflète la différence du nombre de fichiers plutôt qu'une dégradation.
-4. **Surcoût Mini-filtre sur `C:`** : En mode `--admin` (`$MFT` brut), AllocSight contourne l'inspection par fichier de Windows Defender (`WdFilter.sys`) et les contrôles ACL.
+### 3. Choisir le Bon Outil (Alternatives Honnêtes)
+
+- **Recherche instantanée (<50 ms) sur tout le PC** : Choisissez **[Everything](https://www.voidtools.com/)** (index RAM permanent + journal USN).
+- **Exploration graphique interactive (Treemap GUI)** : Choisissez **[WizTree](https://diskanalyzer.com/)** ou **[WinDirStat 2.x](https://github.com/windirstat/windirstat)** (open-source) — AllocSight n'a pas d'interface graphique.
+- **CLI multiplateforme (Linux/macOS/Windows) + TUI / Web UI** : Choisissez **[dua](https://github.com/Byron/dua-cli)**, **[gdu](https://github.com/dundee/gdu)** ou **[dust](https://github.com/bootandy/dust)**.
+- **CLI Windows + Android sans démon pour agents IA et nettoyage sécurisé** : Choisissez **AllocSight** (NT relatif, `$MFT`/UAC, ADB/MTP et garde-fous `[SAFE]`/`[REVIEW]`/`[PROTECTED]`).
+
+### 4. Pistes d'Optimisation Inspirées par nos Pairs (`v1.3.0+`)
+
+1. **Accélération `$MFT` à froid** : Passer à une lecture DMA asynchrone `OVERLAPPED` à double tampon avec `FILE_FLAG_NO_BUFFERING` optionnel pour viser `< 2,0 s` à froid.
+2. **Comptabilité exacte des fichiers résidents MFT (`0 o` de clusters externes)** : Lire `FILE_FULL_DIR_INFORMATION::AllocationSize` et respecter `nonRes == 0` dans `$MFT` pour aligner encore plus finement les résultats sur l'Explorateur Windows et WizTree.
+3. **Cache incrémental optionnel via USN Journal / instantanés** (inspiré d'`Everything` et `gdu --db`).
+
+### Guide de Topologie Multi-Agents et Multi-Disques
+
+1. **SSD Physique Partagé** : Parallélisez uniquement sur des *disques physiques distincts* (`Get-Partition | Select DiskNumber, DriveLetter`).
+2. **Budget de Threads** : Utilisez `-t <cœurs / agents>` (ex. `allocsight tree C:\ -t 4 -q`).
+3. **Mini-filtre sur `C:`** : Le mode `--admin` (`ntfs-mft`) contourne directement l'interception par fichier de `WdFilter.sys` et les contrôles ACL.
 
 ---
 

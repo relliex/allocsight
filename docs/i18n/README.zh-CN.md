@@ -76,72 +76,79 @@
 
 ---
 
-## 性能基准测试：与主流 AI 扫盘方案的横向对比
+## 性能基准测试
 
-当主流 AI Agent（如 Claude Code、Cursor、Codex、Antigravity 等）在 Windows 平台上执行磁盘空间诊断与清理任务时，通常只能临时调用系统 Shell 管道（`PowerShell Get-ChildItem`）、现场编写脚本（`Python os.walk` / `Node.js fs`），或调用通用的 CLI 工具。
+> **开源同行、业界标杆横评与坦诚选型指南**
 
-为了提供 100% 真实、严禁作弊、完全可复现的对比数据，我们在配置 4 KB 簇大小的 NTFS 固态硬盘上生成了包含 **100,000 个文件、1,101 个目录**（`1,100` 个嵌套子目录 + 根目录）的确定性基准测试语料库（每个文件 512 字节：**逻辑数据 48.8 MB，真实物理簇占用 390.6 MB**）。在 **Windows 11 x64 NVMe SSD（12 核 16 线程）** 完全相同的热缓存环境下，对本机已安装的全部扫描方案进行了基准实测（快工具取 5 次运行中位数，多秒级脚本取 2～3 次运行中位数；可通过 [`benchmarks/run_benchmark.ps1`](../../benchmarks/run_benchmark.ps1) 复现）：
+只拿原生 C++ 工具去和脚本对比很容易产生“第一名幻觉”。真正极客、坦诚的做法，是把开源社区与业界公认最快、最成熟的扫盘工具——包括 Rust/Go 开源 CLI 标杆（**`dua`**、**`gdu`**、**`erdtree`**、**`diskus`**、**`pdu`**、**`dust`**，以及纯遍历天花板参考 **`fd`**）、微软官方 **`Sysinternals du64`**，以及 Windows `$MFT`/常驻索引王者（**`WizTree`**、**`Everything`**）——全部请上同一张测试台。**我们的目标不是证明自己天下第一，而是把真实数据摊开，让用户拥有自由选择更好工具的权力，也让我们自己明确下一轮赶超的方向。**
 
-![AllocSight Benchmark Comparison](assets/zh-CN/benchmark.png?v=1.2.0)
+### 1. 十万文件子树同盘基准（无管理员，合成 NTFS 语料库）
 
-| 扫盘方案 / 工具类型 | 扫描实测耗时 | 文件吞吐率 | 相对耗时倍率 | 物理簇核算 (390.6 MB) | 结构化 JSON 输出 | 死循环与云占位安全 |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **AllocSight v1.2.0 (`-t 16`)** | **62.9 ms** *(核心扫描 45.2 ms)* | **1,589,825 个/秒** | **1.00x (基准)** | **100% 精确 (物理+逻辑双核算)** | **内置 (`file:///` + `telemetry`)** | **内核代号校验 + 云占位 0 字节保护** |
-| **AllocSight v1.2.0 (`-t 4`)** | **82.6 ms** | **1,210,654 个/秒** | 慢 1.31 倍 | **100% 精确 (物理+逻辑双核算)** | **内置 (`file:///` + `telemetry`)** | **内核代号校验 + 云占位 0 字节保护** |
-| **AllocSight v1.2.0 (`-t 2`)** | **130.5 ms** | 766,284 个/秒 | 慢 2.07 倍 | **100% 精确 (物理+逻辑双核算)** | **内置 (`file:///` + `telemetry`)** | **内核代号校验 + 云占位 0 字节保护** |
-| **Robocopy (`/L /S /BYTES /MT:16`)** | **188.8 ms** | 529,661 个/秒 | 慢 3.00 倍 | 仅逻辑大小 (48.8 MB) | 无 (仅扁平文本汇总) | 内置基础遍历 |
-| **PowerShell 7.6 (`.NET EnumerateFiles`)** | **199.4 ms** | 501,505 个/秒 | 慢 3.17 倍 | 仅逻辑大小 (48.8 MB) | 无 (需编写脚本) | 遇只读/权限拒绝目录直接崩溃 |
-| **AllocSight v1.2.0 (`-t 1`)** | **201.6 ms** | 496,032 个/秒 | 慢 3.21 倍 | **100% 精确 (物理+逻辑双核算)** | **内置 (`file:///` + `telemetry`)** | **内核代号校验 + 云占位 0 字节保护** |
-| **Python 3.13.3 (`os.scandir` + 缓存 stat)** | **330.9 ms** | 302,206 个/秒 | 慢 5.26 倍 | 仅逻辑大小 (48.8 MB) | 需编写脚本 | 单线程受 GIL 限制 |
-| **CMD (`cmd.exe /c dir /s /a /-c`)** | **981.0 ms** | 101,937 个/秒 | 慢 15.60 倍 | 仅逻辑大小 (48.8 MB) | 无 (倾倒数千行文本撑爆上下文) | 无法处理深层循环符号链接 |
-| **PowerShell 7.6 (`Get-ChildItem -Recurse`)** | **1,557.5 ms** | 64,205 个/秒 | 慢 24.76 倍 | 仅逻辑大小 (48.8 MB) | 无 (`FileInfo` 对象开销极大) | 默认深入交接点引发死循环 |
-| **Python 3.13.3 (`os.walk` + `os.path.getsize`)** | **12,199.2 ms** | 8,197 个/秒 | 慢 193.95 倍 | 仅逻辑大小 (48.8 MB) | 需编写脚本 | 触发 10 万次冗余 `GetFileAttributesExW` 调用 |
-| **Node.js v24.19 (`fs.readdirSync` + stat)** | **12,291.1 ms** | 8,136 个/秒 | 慢 195.41 倍 | 仅逻辑大小 (48.8 MB) | 需编写脚本 | `Dirent` 无大小，触发 10 万次 stat 系统调用 |
+在 **Windows 11 x64 NVMe SSD（12 核 16 线程）** 的同一块非系统 NTFS 卷（4 KB 簇）上生成包含 **100,000 个文件、1,101 个目录**（单文件 512 B）的确定性测试集。全部 16 项对比均在**同一卷、同一会话、统一原生 `> NUL` 输出重定向**的热缓存下实测（`< 1 s` 工具取 5 轮中位数，`> 1 s` 取 2–3 轮中位数；可通过 [`benchmarks/run_benchmark.ps1`](../../benchmarks/run_benchmark.ps1) 一键复现）：
 
-> **百万级大卷与移动端压测验证（脱敏实测）**：
-> - **百万级 NTFS 本地大卷（约 275 万文件、33.3 万目录，热缓存）**：v1.2.0 无管理员 `win32-nt` 将 `tree` 耗时从 **14.02 s 降至 7.54 s（提速 1.86×）**，`top`/`categories`/`analyze` 提速 **1.98×–2.09×**，`--hardlinks` 仅 **7.27 s**（0 次额外 `CreateFileW`）；管理员 `$MFT` 模式（`--admin`）仅 **4.96 s（提速 2.83×，`accessErrors = 0`）**。
-> - **Android 移动端（约 5.6 万 `/sdcard` 文件 + 全量 `/data` 分区）**：无线 ADB 模式 **24.05 s** 实现 100% 空间无死角透视（含 `Android/data`、`/data/data`、`/data/app` 与应用缓存，`accessErrors = 0`）；无 ADB MTP 模式通过批量接口提速 **5.4×**，`fast-5key` 单对象属性查询再快 **2.3×**。
+![AllocSight Benchmark Comparison](assets/zh-CN/benchmark.png?v=1.2.0-peers)
 
-### 多核扩展性与老旧设备算力模拟（1 ~ 16 工作线程实测）
+| 工具 / 开源项目 | 协议 / 语言 | 端到端耗时 | 吞吐速率 | 相对倍率 | 跨平台支持 | 核心特点与客观取舍 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| **AllocSight v1.2.0 (`-t 16`)** | MIT / C++17 | **61.0 ms** | **1,638,675 /s** | **1.00x (基准)** | Windows (+Android) | NT 相对句柄 + 4 KB 物理簇计量 + JSON + 3 级 AI 清理 |
+| **[`dua` v3.2.0](https://github.com/Byron/dua-cli)** (`aggregate`) | MIT / Rust | **77.4 ms** | **1,291,601 /s** | **慢 1.27x** | **Win / Linux / macOS** | **实测反超 AllocSight `-t 4`**；自带交互 TUI (`dua i`)、SVG 火焰图、快照对比（Win 下为逻辑字节） |
+| **AllocSight v1.2.0 (`-t 4`)** | MIT / C++17 | **80.1 ms** | **1,248,995 /s** | 慢 1.31x | Windows (+Android) | AI 智能体 4 线程配额模式，留出 12 个逻辑核余量 |
+| **[`fd` v10.5.2](https://github.com/sharkdp/fd)** *(纯遍历参考)* | MIT / Rust | **89.4 ms** | **1,118,750 /s** | 慢 1.47x | **Win / Linux / macOS** | Rust `ignore` 库纯并行遍历参考（仅列路径，不累加体积） |
+| **[`gdu` v6.0.0](https://github.com/dundee/gdu)** (`-n -p -c`) | MIT / Go | **127.9 ms** | **782,048 /s** | 慢 2.10x | **Win / Linux / macOS** | 交互式 TUI、内置 **Web UI**、SQLite/BadgerDB 持久化缓存、压缩包浏览 |
+| **Robocopy** (`/MT:16 /NFL /NDL`) | Windows 内置 | **165.1 ms** | 605,764 /s | 慢 2.71x | Windows | 零安装；仅扁平文本汇总、仅逻辑字节 |
+| **PowerShell 7.6** (`.NET EnumFiles`) | MIT / .NET | **165.7 ms** | 603,413 /s | 慢 2.72x | 跨平台 | 迭代迅速；仅逻辑字节，需手动捕获 ACL 异常 |
+| **AllocSight v1.2.0 (`-t 1`)** | MIT / C++17 | **170.1 ms** | 587,923 /s | 慢 2.79x | Windows (+Android) | 单线程模式；与 16 线程 Robocopy 及 .NET 基本持平 |
+| **Python 3.13** (`os.scandir`) | PSF / Python | **261.1 ms** | 382,980 /s | 慢 4.28x | 跨平台 | 受 GIL 单线程限制；复用 `DirEntry.stat` 缓存，仅逻辑字节 |
+| **[`erdtree` v3.1.2](https://github.com/solidiquis/erdtree)** (`logical`) | MIT / Rust | **262.7 ms** | 380,734 /s | 慢 4.31x | **Win / Linux / macOS** | 精美彩色目录树与 `.gitignore` 感知 *(Windows 物理模式因逐文件查询为 23.3 s)* |
+| **Node.js v24** (`fs.readdir+stat`) | MIT / JS | **1,001.5 ms** | 99,850 /s | 慢 16.42x | 跨平台 | 同块非系统盘实测（无 `C:\` Defender 额外惩罚）；触发 10 万次 stat |
+| **[`diskus` v0.9.0](https://github.com/sharkdp/diskus)** | MIT / Rust | **1,558.0 ms** | 64,185 /s | 慢 25.54x | **Win / Linux / macOS** | 极简 `du -sh`；Windows 逐文件查询耗时较高（Linux 下极快） |
+| **[`pdu` v0.24.1](https://github.com/KSXGitHub/parallel-disk-usage)** | Apache-2.0 / Rust | **1,566.8 ms** | 63,822 /s | 慢 25.69x | **Win / Linux / macOS** | 终端柱状树与 JSON 输入输出；Windows 存在逐文件元数据开销 |
+| **[`dust` v1.2.8](https://github.com/bootandy/dust)** | Apache-2.0 / Rust | **1,573.7 ms** | 63,544 /s | 慢 25.80x | **Win / Linux / macOS** | 备受欢迎的树形条 CLI；Linux/macOS 表现优异（Windows 逐文件 stat 开销） |
+| **PowerShell 7.6** (`Get-ChildItem`) | MIT / .NET | **2,399.5 ms** | 41,675 /s | 慢 39.34x | 跨平台 | 进程启动 + `FileInfo` 对象开销重；默认跟随交接点 |
+| **Sysinternals `du64`** (`-q`) | 微软官方 | **17,687.2 ms** | 5,654 /s | 慢 289.95x | Windows | 微软官方 Win32 CLI；单线程 + 逐文件 `GetCompressedFileSizeW` |
 
-为确保在老旧低配设备（如单核云虚拟机、双核办公笔记本）及多 Agent 线程预算场景下依然具备亚秒级性能，AllocSight 支持通过 `-t <N>` 参数显式限制并发工作线程数。以下为在基准测试集（100,000 个文件，NTFS 4 KB 簇）上实测的多线程扩展数据：
+### 2. 百万级全盘正面对决（约 275 万文件、33.3 万目录，脱敏实测）
 
-| 硬件配置画像 / 线程参数 | 工作线程数 | 10万文件实测耗时 | 文件吞吐率 | 相对单线程加速 | 对比主流扫描方式优势 |
-| :--- | :---: | :---: | :---: | :---: | :--- |
-| **AllocSight (`-t 1`)** | **1 线程** (单核虚拟机 / 老旧单核 PC) | **201.6 ms** | 496,032 个/秒 | 1.00x | **单线程下依然快于 Python `os.scandir`（1.6x）、`Get-ChildItem`（7.7x）和 Node.js/`os.walk`（60x）** |
-| **AllocSight (`-t 2`)** | **2 线程** (双核轻薄本 / 低功耗设备) | **130.5 ms** | 766,284 个/秒 | 1.54x | **反超 16 线程 Robocopy（1.4x），比 Python `os.scandir` 快 2.5x** |
-| **AllocSight (`-t 4`)** | **4 线程** (四核电脑 / 4 Agent 配额) | **82.6 ms** | **1,210,654 个/秒** | **2.44x** | **比 Robocopy `/MT:16` 快 2.3x，同时留出 12 个逻辑核余量** |
-| **AllocSight v1.2.0 (`-t 16`)** | **16 线程** (现代多核处理器) | **62.9 ms** | **1,589,825 个/秒** | **3.21x** | **NT `NtOpenFile` 相对句柄 + `NtQueryDirectoryFile` + 64KB–1MB `NodeArena` + `104 B` `FsNode`** |
+在包含数百万文件的真实 NTFS 大卷上，**常驻内存索引**、**原始 `$MFT` 直读**与**无管理员目录遍历**之间的架构差异会被彻底放大（同一大卷，除注明外为热缓存实测）：
 
-### 多 Agent 与多盘高并发扫描拓扑优化指南
+| 工具 / 引擎 | 访问层级 | 耗时 (~275 万文件) | 架构说明与客观对比 |
+| :--- | :---: | :---: | :--- |
+| **[`Everything`](https://www.voidtools.com/)** *(架构参照)* | 常驻服务 (`$MFT` + USN) | **< 0.05 s** *(查询)* | **瞬时查询天花板**：靠常驻提权后台服务维护内存索引，桌面秒搜无对手 |
+| **AllocSight v1.2.0 (`--admin`)** | 原始 NTFS `$MFT` (`SEQUENTIAL_SCAN`) | **2.04 s** *(热)* / **~4.96 s** *(冷+UAC)* | 零常驻进程 CLI（热缓存内部解析 `1.95 s`，`accessErrors = 0`），直接输出 JSON 与 3 级清理报告 |
+| **[`WizTree` v4.35](https://diskanalyzer.com/)** (`/admin=1`) | 原始 NTFS `$MFT` (`/exportmaxdepth=2`) | **4.77 s** *(多轮高度稳定)* | Windows 可视化矩形树图王者 + CLI 导出（个人免费）；推测采用无缓冲直读，冷热缓存表现稳定 |
+| **AllocSight v1.2.0 (`--non-admin`)** | Win32 NT 相对句柄 (`-t 16`) | **7.63 s** | 无需 UAC；完整内存树 + 双口径大小（`--hardlinks` 为 `7.27 s`） |
+| **[`fd` v10.5.2](https://github.com/sharkdp/fd)** (`--unrestricted`) | 无管理员 Rust `ignore` (`> NUL`) | **8.38 s** | 纯并行目录遍历参考（不计算文件大小） |
+| **[`dua` v3.2.0](https://github.com/Byron/dua-cli)** (`aggregate`) | 无管理员 Rust `jwalk`/rayon | **8.78 s** | 仅比 AllocSight 无管理员慢 **15%**，且跨平台自带交互 TUI 与火焰图 |
+| **[`gdu` v6.0.0](https://github.com/dundee/gdu)** (`-n -p -c`) | 无管理员 Go 协程 | **9.89 s** | 跨平台 Go，内置交互 TUI、Web UI 与持久化 DB 缓存 |
+| **Robocopy** (`/MT:16 /NFL /NDL`) | 无管理员 Windows 内置 | **28.34 s** | 仅纯文本汇总 |
+| **[`erdtree` v3.1.2](https://github.com/solidiquis/erdtree)** (`logical`) | 无管理员 Rust 树 | **33.44 s** | 丰富的彩色目录树视图 |
 
-在复杂的智能体系统（如多个 AI 子代理同时启动并发扫描多个逻辑驱动器分区）中，常见现象是“某一盘飞速完成，而其余盘耗时较长”。经过系统级工程诊断，这主要源自四大物理与系统架构因素：
+> **Android 移动端压测验证（约 5.6 万 `/sdcard` 文件 + 全量 `/data` 分区，脱敏实测）**：无线 ADB 模式 **24.05 s** 实现 100% 存储无死角审计（含 `Android/data`、`/data/data`、`/data/app`、可清理缓存与卸载残留目录，`accessErrors = 0`）；无 ADB MTP 模式批量属性查询提速 **5.4×**，`fast-5key` 再快 **2.3×**。
 
-1. **物理固态硬盘通道与总线竞争（磁盘共宿主）**：
-   - 多个 Windows 逻辑驱动器分区通常共享同一块物理 NVMe/SATA 固态硬盘（例如同一物理硬盘划分出的两个分区）。
-   - 同时对同一物理磁盘上的两个逻辑分区发起高并发 I/O 扫描，会打满闪存主控队列深度并彻底破坏操作系统的顺序预读机制。
-   - **优化建议**：优先并发扫描**位于不同物理磁盘上的分区**；而对共享同一物理磁盘的分区则建议顺序串行扫描。可通过 `Get-Partition | Select DiskNumber, DriveLetter` 查询硬件映射。
-2. **CPU 线程过度争用（线程配额控制）**：
-   - 默认情况下 AllocSight 会按系统 CPU 逻辑核心数（如 16 核）启动全量工作线程池。
-   - 多个子代理并发启动时若不设限，将产生数十个工作线程强行抢占 CPU 核心，导致剧烈的内核上下文切换与 CPU L1/L2/L3 缓存淘汰。
-   - **优化建议**：为每个并发 Agent 分配线程配额 `-t <总核心数 / 并发Agent数>`。例如 16 核机器运行 4 个 Agent 时，每个实例指定 `-t 4`（`allocsight tree C:\ -t 4 -q`），耗时可降低高达 70%。
-3. **盘符文件总量悬殊（数据体量天然差异）**：
-   - 不同卷的文件数往往存在数量级差距（例如小型数据分区仅有数万文件，亚秒级即可完成；而包含深层开发依赖的分区可达数百万文件，需数秒完成）。耗时差异反映的是文件客观体量，而非扫描卡死。
-4. **系统卷（C: 盘）Minifilter 与安全开销**：
-   - 扫描 C 盘系统分区时，Windows Defender 安全微过滤驱动（`WdFilter.sys`）会实时截获文件遍历调用，加上系统目录严格的 ACL 安全描述符权限校验，系统盘开销天然高于纯数据盘。
+### 3. 坦诚选型指南：什么时候你应该选择别的工具？
 
-### 性能差异与工程实现机制分析
+每个工具都有最适合它的战场，我们把选择权完全交给用户：
 
-1. **65 毫秒内构建完整目录树与簇统计（10 万文件仅 62.9 ms）**：
-   不同于 `robocopy /L` 等纯标量累加工具，AllocSight 在 **62.9 ms**（约 159 万文件/秒；核心扫描 45.2 ms / 221 万文件/秒）内同时完成了完整的 `FsNode` 层次树构建、4 KB 物理簇对齐、重解析点安全校验以及 JSON 序列化——实测比 16 线程 Robocopy 快 **3.00 倍**，比 `.NET EnumerateFiles` 快 **3.17 倍**。v1.2.0 引入了 `NtOpenFile` 相对目录句柄与 `NtQueryDirectoryFile`，管理员模式更可直接通过 4 MB 顺序 DMA 解析原始 NTFS `$MFT`。
-2. **物理簇对齐 vs. 逻辑大小**：
-   在 NTFS 文件系统中，小文件占用整块物理簇（默认 4 KB）。本基准测试包含 10 万个 512 字节文件：
-   - 仅统计逻辑大小时显示为 48.8 MB，无法反映磁盘真实空间消耗。
-   - AllocSight 兼顾输出 **48.8 MB 逻辑大小**与 **390.6 MB 真实物理簇占用**，避免 Agent 误判磁盘可用空间。
-3. **原生 Win32 大页目录流批处理 (`FIND_FIRST_EX_LARGE_FETCH`)**：
-   AllocSight 批量汲取目录项。Python `os.walk` 与 Node.js `fs` 丢弃了底层目录流已包含的文件大小元数据，导致后续触发了 100,000 次冗余属性系统调用，耗时均达到 12 秒以上（慢超 150 倍）。
-4. **云同步占位文件零落盘保护 (`FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS`)**：
-   未本地下载的 OneDrive / iCloud 云端文件逻辑大小巨大，但实际磁盘占用为 0。AllocSight 自动识别云占位属性并将其实际物理占用计为 0 字节，防止 AI 产生误判决策。
+| 如果你的核心需求是…… | 更推荐的选择 | 客观原因 |
+| :--- | :--- | :--- |
+| **全天候秒搜（<50 ms）全电脑任意文件与体积** | **[Everything](https://www.voidtools.com/)** | 常驻后台实时监听 NTFS USN 日志，查询速度比任何一次性扫描器快 1–2 个数量级。 |
+| **人类鼠标点选、可视化矩形树图（Treemap）探索** | **[WizTree](https://diskanalyzer.com/)** 或开源 **[WinDirStat 2.x](https://github.com/windirstat/windirstat)** | AllocSight 是纯 CLI 工具、没有图形界面；肉眼直观排盘 WizTree 与新版 WinDirStat 2.x 体验无可替代。 |
+| **跨平台（Linux / macOS / Windows）或终端交互式 TUI 清理** | **[dua](https://github.com/Byron/dua-cli)**、**[gdu](https://github.com/dundee/gdu)** 或 **[dust](https://github.com/bootandy/dust)** | AllocSight 仅面向 Windows（+ 连接的 Android）；`dua` 与 `gdu` 全平台通用且自带 TUI / Web UI / 火焰图，在 Windows 上同样极快。 |
+| **面向 AI Agent / 自动化的零常驻 Windows + 手机精准空间清理** | **AllocSight** | 集合 NT 相对句柄、UAC 提权 `$MFT`、物理簇/CompactOS/硬链接精准计量、Android ADB/MTP 双模式与 `[SAFE]`/`[REVIEW]`/`[PROTECTED]` JSON 护栏。 |
+
+### 4. 从同行身上学到的事与下一代优化目标（Roadmap）
+
+把 `WizTree`、`Everything`、`dua`、`gdu`、`diskus` 纳入同台实测后，我们明确了 `v1.3.0+` 的三项重点赶超方向：
+
+1. **攻克冷缓存原始 `$MFT` 耗时**：当前 `MftScanner` 采用同步 `FILE_FLAG_SEQUENTIAL_SCAN`（冷读+UAC 约 `4.96 s`），后续拟改用双缓冲异步 `OVERLAPPED` DMA + 可选 `FILE_FLAG_NO_BUFFERING`，在不污染系统页缓存的前提下将冷扫时间压向 `< 2.0 s`。
+2. **对齐 NTFS MFT 常驻小文件（`0 B` 外部簇）**：通过对比 `WizTree` 与 `diskus` 我们注意到，NTFS 中小于约 `700 B` 的小文件直接内联在 1 KB MFT 记录内，不占用额外 4 KB 数据簇；后续将直接读取 `FILE_FULL_DIR_INFORMATION::AllocationSize` 并在 `$MFT` 引擎中支持与资源管理器 / WizTree 完全一致的常驻文件计量口径。
+3. **可选 USN 日志 / 快照增量缓存**：借鉴 `Everything` 与 `gdu --db`，探索无后台常驻进程的轻量级增量快照机制，让 AI Agent 的二次复扫压缩至 100 ms 内。
+
+### 多 Agent 与多盘高并发扫描拓扑指南
+
+1. **物理 SSD 共宿主隔离**：优先并发扫描位于*不同物理磁盘*上的分区（`Get-Partition | Select DiskNumber, DriveLetter`），同一物理盘上的分区建议串行扫描，避免打满 NVMe 队列。
+2. **CPU 线程配额控制**：多 Agent 并发时指定 `-t <核心数 / Agent 数>`（例如 16 线程机器跑 4 个 Agent 用 `allocsight tree C:\ -t 4 -q`），可减少高达 70% 上下文切换开销。
+3. **系统盘（`C:`）微过滤开销**：无管理员扫描 `C:\` 会受 Windows Defender（`WdFilter.sys`）与 ACL 校验影响；传入 `--admin`（`$MFT` 模式）可直接绕过逐文件微过滤拦截。
 
 ---
 
