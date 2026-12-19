@@ -71,8 +71,18 @@ public:
             });
         }
 
+        std::vector<WpdDeviceInfo> wpdDevices;
+        std::vector<AdbDeviceInfo> adbDevices;
+        if (includeUnlocal) {
+            std::thread tWpd([&]() { wpdDevices = WpdManager::enumerateDevices(true); });
+            std::thread tAdb([&]() { adbDevices = AdbManager::enumerateDevices(true); });
+            tWpd.join();
+            tAdb.join();
+        }
+
+        bool elevated = isProcessElevated();
         if (jsonMode) {
-            out << "{\n  \"drives\": [\n";
+            out << "{\n  \"isAdmin\": " << (elevated ? "true" : "false") << ",\n  \"drives\": [\n";
             for (size_t i = 0; i < rows.size(); ++i) {
                 const auto& r = rows[i];
                 double pct = (r.total > 0) ? (static_cast<double>(r.used) * 100.0 / static_cast<double>(r.total)) : 0.0;
@@ -86,9 +96,9 @@ public:
             }
             if (includeUnlocal) {
                 out << "  ],\n";
-                WpdManager::renderWpdDrivesJson(out);
+                WpdManager::renderWpdDrivesJson(out, &wpdDevices);
                 out << ",\n";
-                AdbManager::renderAdbDrivesJson(out);
+                AdbManager::renderAdbDrivesJson(out, &adbDevices);
                 out << "}\n";
             } else {
                 out << "  ]\n}\n";
@@ -97,7 +107,8 @@ public:
         }
 
         out << "================================================================================\n";
-        out << " AllocSight - Logical Volumes Overview\n";
+        out << " AllocSight - Logical Volumes Overview ("
+            << (elevated ? "Administrator / NTFS MFT Ready" : "Standard Non-Admin Mode") << ")\n";
         out << "================================================================================\n";
         out << "Drive   FS       Total Cap     Allocated     Free Space    Usage\n";
         out << "------  -------  ------------  ------------  ------------  ---------------------\n";
@@ -117,8 +128,8 @@ public:
         }
 
         if (includeUnlocal) {
-            WpdManager::renderWpdDrivesText(out);
-            AdbManager::renderAdbDrivesText(out);
+            WpdManager::renderWpdDrivesText(out, &wpdDevices);
+            AdbManager::renderAdbDrivesText(out, &adbDevices);
         }
     }
 
@@ -126,7 +137,9 @@ public:
         if (!summary) return;
         std::string pad(indent, ' ');
         out << ",\n" << pad << "\"telemetry\": {\n"
-            << pad << "  \"version\": \"1.1.3\",\n"
+            << pad << "  \"version\": \"1.2.0\",\n"
+            << pad << "  \"scanMode\": \"" << escapeJson(summary->scanMode) << "\",\n"
+            << pad << "  \"isAdmin\": " << (summary->isAdmin ? "true" : "false") << ",\n"
             << pad << "  \"elapsedMs\": " << std::fixed << std::setprecision(2) << summary->elapsedMs << ",\n"
             << pad << "  \"filesCount\": " << summary->filesCount << ",\n"
             << pad << "  \"dirsCount\": " << summary->dirsCount << ",\n"
@@ -171,24 +184,81 @@ public:
         emitTreeLevel(root, "", 1, opts, rootTotal, out);
     }
 
-    // 2. Top-N largest files / directories
+    // 2. Top-N largest files / directories (online min-heap + exact subtree pruning)
     static void renderTop(const FsNode* root, const RenderOptions& opts, std::ostream& out = std::cout, const ScanSummary* summary = nullptr) {
         if (!root) return;
+        const bool canPrune = opts.useLogical || (summary == nullptr || summary->hardLinksDeduped == 0);
+        const bool useLog = opts.useLogical;
+        const size_t kLimit = (opts.topLimit > 0) ? static_cast<size_t>(opts.topLimit) : 0;
+
         std::vector<const FsNode*> items;
-        gatherNodes(root, items, opts.filesOnly, opts.dirsOnly, true);
+        if (kLimit > 0) {
+            items.reserve(kLimit + 1);
+            auto minHeapCmp = [useLog](const FsNode* a, const FsNode* b) {
+                return metricBytes(a, useLog) > metricBytes(b, useLog);
+            };
+            int64_t threshold = opts.minBytes;
 
-        std::sort(items.begin(), items.end(), [&](const FsNode* a, const FsNode* b) {
-            return metricBytes(a, opts.useLogical) > metricBytes(b, opts.useLogical);
+            auto visit = [&](auto& self, const FsNode* node, bool isRoot) -> void {
+                if (!isRoot) {
+                    bool eligible = (opts.filesOnly && node->isFile()) ||
+                                    (opts.dirsOnly && node->isDirectory()) ||
+                                    (!opts.filesOnly && !opts.dirsOnly);
+                    if (eligible) {
+                        int64_t sz = metricBytes(node, useLog);
+                        if (items.size() < kLimit) {
+                            if (sz >= opts.minBytes) {
+                                items.push_back(node);
+                                std::push_heap(items.begin(), items.end(), minHeapCmp);
+                                if (items.size() == kLimit) {
+                                    threshold = (std::max)(opts.minBytes, metricBytes(items.front(), useLog));
+                                }
+                            }
+                        } else if (sz > threshold) {
+                            std::pop_heap(items.begin(), items.end(), minHeapCmp);
+                            items.back() = node;
+                            std::push_heap(items.begin(), items.end(), minHeapCmp);
+                            threshold = (std::max)(opts.minBytes, metricBytes(items.front(), useLog));
+                        }
+                    }
+                }
+
+                for (const auto& c : node->children) {
+                    if (c->isContainer()) {
+                        if (canPrune) {
+                            int64_t csz = metricBytes(c, useLog);
+                            if (items.size() >= kLimit ? (csz <= threshold) : (csz < opts.minBytes)) {
+                                continue;
+                            }
+                        }
+                        self(self, c, false);
+                    } else if (!opts.dirsOnly) {
+                        int64_t sz = metricBytes(c, useLog);
+                        if (items.size() < kLimit) {
+                            if (sz >= opts.minBytes) {
+                                items.push_back(c);
+                                std::push_heap(items.begin(), items.end(), minHeapCmp);
+                                if (items.size() == kLimit) {
+                                    threshold = (std::max)(opts.minBytes, metricBytes(items.front(), useLog));
+                                }
+                            }
+                        } else if (sz > threshold) {
+                            std::pop_heap(items.begin(), items.end(), minHeapCmp);
+                            items.back() = c;
+                            std::push_heap(items.begin(), items.end(), minHeapCmp);
+                            threshold = (std::max)(opts.minBytes, metricBytes(items.front(), useLog));
+                        }
+                    }
+                }
+            };
+            visit(visit, root, true);
+        } else {
+            gatherNodes(root, items, opts.filesOnly, opts.dirsOnly, true, opts.minBytes, useLog, canPrune);
+        }
+
+        std::sort(items.begin(), items.end(), [useLog](const FsNode* a, const FsNode* b) {
+            return metricBytes(a, useLog) > metricBytes(b, useLog);
         });
-
-        if (opts.minBytes > 0) {
-            items.erase(std::remove_if(items.begin(), items.end(), [&](const FsNode* n) {
-                return metricBytes(n, opts.useLogical) < opts.minBytes;
-            }), items.end());
-        }
-        if (opts.topLimit > 0 && static_cast<int>(items.size()) > opts.topLimit) {
-            items.resize(opts.topLimit);
-        }
 
         int64_t rootTotal = (std::max<int64_t>)(1, metricBytes(root, opts.useLogical));
         if (opts.jsonOutput) {
@@ -236,7 +306,7 @@ public:
         }
     }
 
-    // 3. Breakdown by File Categories & Extensions
+    // 3. Breakdown by File Categories & Extensions (O(1) stack-buffered ASCII fast path)
     static void renderCategories(const FsNode* root, const QueryFilter& filter, const RenderOptions& opts, std::ostream& out = std::cout, const ScanSummary* summary = nullptr) {
         if (!root) return;
         struct StatBucket {
@@ -244,43 +314,88 @@ public:
             int64_t allocatedBytes = 0;
             int64_t logicalBytes = 0;
         };
-        std::map<std::string, StatBucket> catMap;
-        std::map<std::string, StatBucket> extMap;
+        const size_t nCats = filter.categoryCount();
+        std::vector<StatBucket> catBuckets(nCats + 1);
+        FlatStringMap<StatBucket> extMap;
 
         auto traverse = [&](auto& self, const FsNode* n) -> void {
             if (n->isFile()) {
-                std::string cat = filter.classifyFile(n->name);
-                auto& cb = catMap[cat];
+                std::wstring_view fname = n->name;
+                auto dot = fname.find_last_of(L'.');
+                size_t catIdx = nCats;
+                StatBucket* eb = nullptr;
+
+                if (dot != std::wstring_view::npos && dot + 1 < fname.size()) {
+                    std::wstring_view extW = fname.substr(dot + 1);
+                    if (extW.size() <= 56) {
+                        char buf[64];
+                        buf[0] = '.';
+                        bool allAscii = true;
+                        for (size_t i = 0; i < extW.size(); ++i) {
+                            wchar_t wc = extW[i];
+                            if (wc > 127) { allAscii = false; break; }
+                            buf[i + 1] = (wc >= L'A' && wc <= L'Z')
+                                ? static_cast<char>(wc - L'A' + L'a')
+                                : static_cast<char>(wc);
+                        }
+                        if (allAscii) {
+                            catIdx = filter.classifyLowerExt(std::string_view(buf + 1, extW.size()));
+                            eb = &extMap.getOrInsert(std::string_view(buf, extW.size() + 1));
+                        }
+                    }
+                    if (!eb) {
+                        std::string lowerExt = asciiLower(wideToUtf8(extW));
+                        catIdx = filter.classifyLowerExt(lowerExt);
+                        std::string dotExt;
+                        dotExt.reserve(lowerExt.size() + 1);
+                        dotExt.push_back('.');
+                        dotExt.append(lowerExt);
+                        eb = &extMap.getOrInsert(dotExt);
+                    }
+                } else {
+                    eb = &extMap.getOrInsert("(no ext)");
+                }
+
+                auto& cb = catBuckets[catIdx];
                 cb.count++;
                 cb.allocatedBytes += n->allocatedBytes;
                 cb.logicalBytes += n->logicalBytes;
 
-                std::string ext = "(no ext)";
-                auto dot = n->name.find_last_of(L'.');
-                if (dot != std::wstring::npos && dot + 1 < n->name.size()) {
-                    ext = "." + asciiLower(wideToUtf8(n->name.substr(dot + 1)));
-                }
-                auto& eb = extMap[ext];
-                eb.count++;
-                eb.allocatedBytes += n->allocatedBytes;
-                eb.logicalBytes += n->logicalBytes;
+                eb->count++;
+                eb->allocatedBytes += n->allocatedBytes;
+                eb->logicalBytes += n->logicalBytes;
                 return;
             }
             for (const auto& c : n->children) self(self, c);
         };
         traverse(traverse, root);
 
-        std::vector<std::pair<std::string, StatBucket>> sortedCats(catMap.begin(), catMap.end());
+        std::vector<std::pair<std::string, StatBucket>> sortedCats;
+        sortedCats.reserve(nCats + 1);
+        for (size_t i = 0; i <= nCats; ++i) {
+            if (catBuckets[i].count > 0) {
+                sortedCats.emplace_back(filter.categoryName(i), catBuckets[i]);
+            }
+        }
         std::sort(sortedCats.begin(), sortedCats.end(), [](const auto& a, const auto& b) {
             return a.second.allocatedBytes > b.second.allocatedBytes;
         });
 
-        std::vector<std::pair<std::string, StatBucket>> sortedExts(extMap.begin(), extMap.end());
-        std::sort(sortedExts.begin(), sortedExts.end(), [](const auto& a, const auto& b) {
+        std::vector<std::pair<std::string, StatBucket>> sortedExts;
+        sortedExts.reserve(extMap.size());
+        for (const auto& slot : extMap.slots()) {
+            if (slot.occupied) {
+                sortedExts.emplace_back(slot.key, slot.value);
+            }
+        }
+        auto extCmp = [](const auto& a, const auto& b) {
             return a.second.allocatedBytes > b.second.allocatedBytes;
-        });
+        };
         if (opts.topLimit > 0 && static_cast<int>(sortedExts.size()) > opts.topLimit) {
+            std::partial_sort(sortedExts.begin(), sortedExts.begin() + opts.topLimit, sortedExts.end(), extCmp);
             sortedExts.resize(opts.topLimit);
+        } else {
+            std::sort(sortedExts.begin(), sortedExts.end(), extCmp);
         }
 
         int64_t totalAlloc = (std::max<int64_t>)(1, root->allocatedBytes);
@@ -327,46 +442,65 @@ public:
         }
     }
 
-    // Collect cleanup diagnostic candidates across the tree
-    static std::vector<CleanupFinding> collectDiagnosticCandidates(const FsNode* root) {
+    // Collect cleanup diagnostic candidates across the tree (zero-alloc wstring_view rules + small-subtree pruning)
+    // Optionally collects vital user-content [PROTECTED] paths so AI agents never delete irreplaceable personal files.
+    static std::vector<CleanupFinding> collectDiagnosticCandidates(
+        const FsNode* root,
+        bool hasHardLinks = false,
+        std::vector<CleanupFinding>* outProtected = nullptr)
+    {
         std::vector<CleanupFinding> findings;
         if (!root) return findings;
 
         FILETIME nowFt = nowFileTime();
         uint64_t nowTicks = fileTimeToTicks(nowFt);
         constexpr uint64_t kDayTicks = 86400ULL * 10000000ULL;
+        constexpr int64_t kMinDiagBytes = 10LL * 1024 * 1024;
+        const bool isAndroidRoot = wideStartsWithIgnoreCaseAscii(root->name, L"Android:") ||
+                                   wideStartsWithIgnoreCaseAscii(root->name, L"/sdcard") ||
+                                   wideStartsWithIgnoreCaseAscii(root->name, L"[Public User Storage") ||
+                                   wideStartsWithIgnoreCaseAscii(root->name, L"[wpd:") ||
+                                   wideStartsWithIgnoreCaseAscii(root->name, L"[mtp:");
+        const bool canPruneSmallDirs = (!hasHardLinks && !isAndroidRoot);
+        const int64_t kCacheDirThreshold = isAndroidRoot ? (2LL * 1024 * 1024) : kMinDiagBytes;
+        const int64_t kJunkFileThreshold = isAndroidRoot ? (1LL * 1024 * 1024) : kMinDiagBytes;
+        const int64_t kStaleFileThreshold = isAndroidRoot ? (50LL * 1024 * 1024) : (250LL * 1024 * 1024);
 
-        auto stripArchiveExt = [](const std::string& fname) -> std::string {
-            static const char* kExts[] = {".tar.gz", ".tar.xz", ".tar.bz2", ".zip", ".7z", ".rar", ".tar", ".tgz"};
-            for (const char* ext : kExts) {
-                size_t elen = std::strlen(ext);
-                if (fname.size() > elen && fname.compare(fname.size() - elen, elen, ext) == 0) {
-                    return fname.substr(0, fname.size() - elen);
-                }
+        auto isProtectedPersonalDir = [&](const FsNode* n) -> const char* {
+            if (!isAndroidRoot || !n->isDirectory()) return nullptr;
+            std::wstring_view w = n->name;
+            if (wideEqualsIgnoreCaseAscii(w, L"camera") && n->parent && wideEqualsIgnoreCaseAscii(n->parent->name, L"dcim")) {
+                return "Original camera photos and videos (DO NOT auto-delete)";
             }
-            return "";
+            if (wideEqualsIgnoreCaseAscii(w, L"callrecord") || wideEqualsIgnoreCaseAscii(w, L"recordings") ||
+                wideEqualsIgnoreCaseAscii(w, L"recorder")) {
+                return "Personal voice and call recordings (DO NOT auto-delete)";
+            }
+            if (wideEqualsIgnoreCaseAscii(w, L"documents")) {
+                return "Personal documents folder (DO NOT auto-delete)";
+            }
+            if (wideEqualsIgnoreCaseAscii(w, L"huaweibackup") || wideEqualsIgnoreCaseAscii(w, L"mibackup") ||
+                wideEqualsIgnoreCaseAscii(w, L"honorbackup") || wideEqualsIgnoreCaseAscii(w, L"titaniumbackup") ||
+                (wideEqualsIgnoreCaseAscii(w, L"backup") && n->parent && (n->parent == root || wideEqualsIgnoreCaseAscii(n->parent->name, L"[Public User Storage (/sdcard)]")))) {
+                return "Device/app backup archive directory (DO NOT auto-delete)";
+            }
+            return nullptr;
         };
 
-        auto inspectNode = [&](auto& self, const FsNode* n) -> void {
-            std::string segUtf8 = wideToUtf8(n->name);
-            std::string segLow = asciiLower(segUtf8);
-
-            // Build sibling directory set lazily only if an archive >= 50 MB is encountered
-            bool builtSiblings = false;
-            std::unordered_set<std::string> siblingDirNames;
-            auto getSiblingDirs = [&]() -> const std::unordered_set<std::string>& {
-                if (!builtSiblings) {
-                    builtSiblings = true;
-                    if (n->isContainer()) {
-                        for (const auto& ch : n->children) {
-                            if (ch->isDirectory()) {
-                                siblingDirNames.insert(asciiLower(wideToUtf8(ch->name)));
-                            }
-                        }
-                    }
-                }
-                return siblingDirNames;
+        auto stripArchiveExtW = [](std::wstring_view fname) -> std::wstring_view {
+            static constexpr std::wstring_view kExts[] = {
+                L".tar.gz", L".tar.xz", L".tar.bz2", L".zip", L".7z", L".rar", L".tar", L".tgz"
             };
+            for (std::wstring_view ext : kExts) {
+                if (fname.size() > ext.size() && wideEndsWithIgnoreCaseAscii(fname, ext)) {
+                    return fname.substr(0, fname.size() - ext.size());
+                }
+            }
+            return {};
+        };
+
+        auto inspectNode = [&](auto& self, const FsNode* n, bool isRoot, bool insideProtected, bool insideReview) -> void {
+            std::wstring_view nameW = n->name;
 
             if (n->isDirectory()) {
                 if (n->diagTag == NodeDiagTag::AndroidAppCache) {
@@ -377,8 +511,16 @@ public:
                 }
                 if (n->diagTag == NodeDiagTag::AndroidLeftover) {
                     for (const auto& ch : n->children) {
-                        findings.push_back({"android_junk_logs", "SAFE", "Detected leftover installer or debug trace file", ch});
+                        findings.push_back({"android_junk_logs", "SAFE", "Detected temporary or debug trace log file", ch});
                     }
+                    return;
+                }
+                if (n->diagTag == NodeDiagTag::AndroidOrphanObb) {
+                    findings.push_back({"android_orphan_obb", "SAFE", "Orphaned game OBB expansion folder from an UNINSTALLED app", n});
+                    return;
+                }
+                if (n->diagTag == NodeDiagTag::AndroidOrphanApp) {
+                    findings.push_back({"android_orphan_app_data", "REVIEW", "Leftover Android/data or media folder from an UNINSTALLED app (verify no exported user files)", n});
                     return;
                 }
                 if (n->diagTag == NodeDiagTag::AndroidAppData) {
@@ -386,154 +528,291 @@ public:
                         findings.push_back({"android_app_data_hog", "REVIEW", "Large app private data (chat records, offline media, local database)", n});
                     }
                 }
-                if (segLow == "$recycle.bin" || segLow == "recycler") {
+                if (wideEqualsIgnoreCaseAscii(nameW, L"$recycle.bin") || wideEqualsIgnoreCaseAscii(nameW, L"recycler")) {
                     if (n->allocatedBytes > 0) {
                         findings.push_back({"recycle_bin", "SAFE", "Windows Recycle Bin contents", n});
                     }
                     return;
                 }
-                if (segLow == "temp" || segLow == "tmp" || segLow == "_tmp" ||
-                    segLow == "cache" || segLow == "caches" || segLow == "dxcache" ||
-                    segLow == "ota-artifacts" || segLow == "squirreltemp" ||
-                    segLow == "_cacache" || segLow == "node_cache" || segLow == "pnpm-cache" ||
-                    segLow == "cachedextensionvsixs" || segLow == "crashpad" || segLow == "crashdumps" ||
-                    segLow == "shadercache" || segLow == "gpucache" || segLow == "code cache" ||
-                    segLow == "htmlcache" || segLow == ".bu-chrome-profile") {
-                    if (n->allocatedBytes >= 10LL * 1024 * 1024) {
-                        findings.push_back({"safe_temp_cache", "SAFE", "Cache / temporary / crash-dump directory (>= 10 MB)", n});
-                    }
+                if (isAndroidRoot && n->allocatedBytes >= 1LL * 1024 * 1024 && (
+                    wideEqualsIgnoreCaseAscii(nameW, L".recyclebinhw") ||
+                    wideEqualsIgnoreCaseAscii(nameW, L".trash") ||
+                    wideEqualsIgnoreCaseAscii(nameW, L".trashbin") ||
+                    wideEqualsIgnoreCaseAscii(nameW, L".recycle") ||
+                    wideEqualsIgnoreCaseAscii(nameW, L"trashbin") ||
+                    wideEqualsIgnoreCaseAscii(nameW, L".thumbnails") ||
+                    wideEqualsIgnoreCaseAscii(nameW, L"thumbnails") ||
+                    wideEqualsIgnoreCaseAscii(nameW, L"thumbcache") ||
+                    (wideEqualsIgnoreCaseAscii(nameW, L"thumb") && n->parent &&
+                     wideEqualsIgnoreCaseAscii(n->parent->name, L".photoshare")))) {
+                    findings.push_back({"mobile_trash_thumbnails", "SAFE", "Mobile recycle bin or regenerable gallery thumbnail cache (>= 1 MB)", n});
                     return;
                 }
-                if (segLow.rfind("codex-runtime-install-", 0) == 0 ||
-                    segLow.rfind("edge-profile", 0) == 0) {
-                    if (n->allocatedBytes >= 20LL * 1024 * 1024) {
-                        findings.push_back({"orphan_staging", "SAFE", "Orphaned runtime staging or automation browser profile", n});
+
+                // Detect [PROTECTED] personal data folders so neither AllocSight nor AI agents auto-delete vital user content
+                if (!isRoot && !insideProtected) {
+                    if (const char* protReason = isProtectedPersonalDir(n)) {
+                        if (outProtected && n->allocatedBytes >= 1LL * 1024 * 1024) {
+                            outProtected->push_back({"protected_personal_data", "PROTECTED", protReason, n});
+                        }
+                        insideProtected = true;
                     }
+                }
+
+                // Prune small subtrees (< 10 MB) on PC that cannot trigger any remaining directory or file threshold
+                if (!isRoot && canPruneSmallDirs && n->allocatedBytes < kMinDiagBytes && n->diagTag == NodeDiagTag::None) {
                     return;
                 }
-                if (segUtf8.find(" - 副本") != std::string::npos ||
-                    segLow.find(" - copy") != std::string::npos ||
-                    segLow == "old_backup") {
-                    if (n->allocatedBytes >= 50LL * 1024 * 1024) {
+
+                if (!insideProtected && n->allocatedBytes >= kCacheDirThreshold) {
+                    if (wideEqualsIgnoreCaseAscii(nameW, L"temp") || wideEqualsIgnoreCaseAscii(nameW, L"tmp") ||
+                        wideEqualsIgnoreCaseAscii(nameW, L"_tmp") || wideEqualsIgnoreCaseAscii(nameW, L"cache") ||
+                        wideEqualsIgnoreCaseAscii(nameW, L"caches") || wideEqualsIgnoreCaseAscii(nameW, L"code_cache") ||
+                        wideEqualsIgnoreCaseAscii(nameW, L"dxcache") ||
+                        wideEqualsIgnoreCaseAscii(nameW, L"ota-artifacts") || wideEqualsIgnoreCaseAscii(nameW, L"squirreltemp") ||
+                        wideEqualsIgnoreCaseAscii(nameW, L"_cacache") || wideEqualsIgnoreCaseAscii(nameW, L"node_cache") ||
+                        wideEqualsIgnoreCaseAscii(nameW, L"pnpm-cache") || wideEqualsIgnoreCaseAscii(nameW, L"cachedextensionvsixs") ||
+                        wideEqualsIgnoreCaseAscii(nameW, L"crashpad") || wideEqualsIgnoreCaseAscii(nameW, L"crashdumps") ||
+                        wideEqualsIgnoreCaseAscii(nameW, L"shadercache") || wideEqualsIgnoreCaseAscii(nameW, L"gpucache") ||
+                        wideEqualsIgnoreCaseAscii(nameW, L"code cache") || wideEqualsIgnoreCaseAscii(nameW, L"htmlcache") ||
+                        wideEqualsIgnoreCaseAscii(nameW, L".bu-chrome-profile") ||
+                        (isAndroidRoot && (
+                            wideEqualsIgnoreCaseAscii(nameW, L"image_cache") || wideEqualsIgnoreCaseAscii(nameW, L"img_cache") ||
+                            wideEqualsIgnoreCaseAscii(nameW, L"video_cache") || wideEqualsIgnoreCaseAscii(nameW, L"glide_cache") ||
+                            wideEqualsIgnoreCaseAscii(nameW, L"fresco_cache") || wideEqualsIgnoreCaseAscii(nameW, L"okhttp_cache") ||
+                            wideEqualsIgnoreCaseAscii(nameW, L"exo_cache") || wideEqualsIgnoreCaseAscii(nameW, L"ad_cache") ||
+                            wideEqualsIgnoreCaseAscii(nameW, L"adcache") || wideEqualsIgnoreCaseAscii(nameW, L"splash_ad") ||
+                            wideEqualsIgnoreCaseAscii(nameW, L"xlog") || wideEqualsIgnoreCaseAscii(nameW, L"tlog") ||
+                            wideEqualsIgnoreCaseAscii(nameW, L"flog") || wideEqualsIgnoreCaseAscii(nameW, L"msflogs") ||
+                            wideEqualsIgnoreCaseAscii(nameW, L"wxacache") || wideEqualsIgnoreCaseAscii(nameW, L"bugly") ||
+                            wideEqualsIgnoreCaseAscii(nameW, L"tombstones") || wideEqualsIgnoreCaseAscii(nameW, L"anr")))) {
+                        findings.push_back({"safe_temp_cache", "SAFE",
+                            isAndroidRoot ? "Mobile app cache / ad cache / debug log directory (>= 2 MB)"
+                                          : "Cache / temporary / crash-dump directory (>= 10 MB)", n});
+                        return;
+                    }
+                }
+                if (!insideProtected && !insideReview && isAndroidRoot && n->allocatedBytes >= 50LL * 1024 * 1024 && (
+                    wideEqualsIgnoreCaseAscii(nameW, L"weixin") ||
+                    wideEqualsIgnoreCaseAscii(nameW, L"micromsg") ||
+                    wideEqualsIgnoreCaseAscii(nameW, L"qq") ||
+                    wideEqualsIgnoreCaseAscii(nameW, L"qqfile_recv") ||
+                    wideEqualsIgnoreCaseAscii(nameW, L"qq_images") ||
+                    wideEqualsIgnoreCaseAscii(nameW, L"telegram") ||
+                    wideEqualsIgnoreCaseAscii(nameW, L"screenshots") ||
+                    wideEqualsIgnoreCaseAscii(nameW, L"pixiv") ||
+                    wideEqualsIgnoreCaseAscii(nameW, L"douyin"))) {
+                    findings.push_back({"mobile_app_media_cache", "REVIEW", "Messenger/social app saved media or cached files (>= 50 MB) — review before clearing", n});
+                    insideReview = true; // Still inspect inside for specific SAFE junk logs/caches, but don't double-flag REVIEW children
+                }
+                if (!insideProtected && n->allocatedBytes >= 20LL * 1024 * 1024 &&
+                    (wideStartsWithIgnoreCaseAscii(nameW, L"codex-runtime-install-") ||
+                     wideStartsWithIgnoreCaseAscii(nameW, L"edge-profile"))) {
+                    findings.push_back({"orphan_staging", "SAFE", "Orphaned runtime staging or automation browser profile", n});
+                    return;
+                }
+                if (!insideProtected && n->allocatedBytes >= 50LL * 1024 * 1024) {
+                    if (nameW.find(L" - \u526F\u672C") != std::wstring_view::npos ||
+                        wideContainsIgnoreCaseAscii(nameW, L" - copy") ||
+                        wideEqualsIgnoreCaseAscii(nameW, L"old_backup")) {
                         findings.push_back({"duplicate_copy_folder", "REVIEW", "Duplicate backup / copy folder (>= 50 MB)", n});
                         return;
                     }
-                }
-                if (segLow == "node_modules" || segLow == ".venv" || segLow == "venv" ||
-                    segLow == "__pycache__" || segLow == "target") {
-                    if (n->allocatedBytes >= 50LL * 1024 * 1024) {
+                    if (wideEqualsIgnoreCaseAscii(nameW, L"node_modules") || wideEqualsIgnoreCaseAscii(nameW, L".venv") ||
+                        wideEqualsIgnoreCaseAscii(nameW, L"venv") || wideEqualsIgnoreCaseAscii(nameW, L"__pycache__") ||
+                        wideEqualsIgnoreCaseAscii(nameW, L"target")) {
                         findings.push_back({"dev_artifacts", "REVIEW", "Rebuildable developer dependency or build directory (>= 50 MB)", n});
                         return;
                     }
-                }
-                if (segLow == ".gradle" || segLow == "gradle_cache" ||
-                    segLow == "go-build" || segLow == ".m2" || segLow == ".nuget" ||
-                    segLow == "nuget_packages" || segLow == ".cargo_cache" ||
-                    segLow == "huggingface" || segLow == "torch_cache") {
-                    if (n->allocatedBytes >= 50LL * 1024 * 1024) {
+                    if (wideEqualsIgnoreCaseAscii(nameW, L".gradle") || wideEqualsIgnoreCaseAscii(nameW, L"gradle_cache") ||
+                        wideEqualsIgnoreCaseAscii(nameW, L"go-build") || wideEqualsIgnoreCaseAscii(nameW, L".m2") ||
+                        wideEqualsIgnoreCaseAscii(nameW, L".nuget") || wideEqualsIgnoreCaseAscii(nameW, L"nuget_packages") ||
+                        wideEqualsIgnoreCaseAscii(nameW, L".cargo_cache") || wideEqualsIgnoreCaseAscii(nameW, L"huggingface") ||
+                        wideEqualsIgnoreCaseAscii(nameW, L"torch_cache")) {
                         findings.push_back({"package_manager_caches", "REVIEW", "Package manager / ML cache (>= 50 MB); safe to delete if rebuild is planned", n});
                         return;
                     }
-                }
-                if (segLow == ".vs" || segLow == "workspacestorage" || segLow == ".idea") {
-                    if (n->allocatedBytes >= 50LL * 1024 * 1024) {
+                    if (wideEqualsIgnoreCaseAscii(nameW, L".vs") || wideEqualsIgnoreCaseAscii(nameW, L"workspacestorage") ||
+                        wideEqualsIgnoreCaseAscii(nameW, L".idea")) {
                         findings.push_back({"ide_system_caches", "REVIEW", "IDE workspace / indexing cache (>= 50 MB); safe to delete and regenerate", n});
                         return;
                     }
                 }
-                if (segLow == "pack" && n->parent && asciiLower(wideToUtf8(n->parent->name)) == "objects") {
-                    if (n->allocatedBytes >= 200LL * 1024 * 1024) {
-                        findings.push_back({"bloated_git_pack", "REVIEW", "Large Git pack objects (>= 200 MB); run 'git gc --prune=now' to reclaim", n});
-                        return;
-                    }
+                if (!insideProtected && n->allocatedBytes >= 200LL * 1024 * 1024 &&
+                    wideEqualsIgnoreCaseAscii(nameW, L"pack") &&
+                    n->parent && wideEqualsIgnoreCaseAscii(n->parent->name, L"objects")) {
+                    findings.push_back({"bloated_git_pack", "REVIEW", "Large Git pack objects (>= 200 MB); run 'git gc --prune=now' to reclaim", n});
+                    return;
                 }
             }
 
-            // Inspect child files (including sibling-extracted archive detection)
+            // Build sibling directory set lazily ONLY if an archive >= 50 MB is actually encountered in this folder
+            bool builtSiblings = false;
+            std::unordered_set<std::wstring> siblingDirNames;
+            auto hasSiblingDir = [&](std::wstring_view stemW) -> bool {
+                if (!builtSiblings) {
+                    builtSiblings = true;
+                    if (n->isContainer()) {
+                        for (const auto& ch : n->children) {
+                            if (ch->isDirectory()) {
+                                siblingDirNames.insert(wideLower(ch->name));
+                            }
+                        }
+                    }
+                }
+                return siblingDirNames.count(wideLower(stemW)) > 0;
+            };
+
+            // Inspect child files and recurse into subdirectories
             for (const auto& c : n->children) {
                 if (c->isFile()) {
                     if (c->diagTag == NodeDiagTag::AndroidAppCache) {
                         findings.push_back({"android_app_cache", "SAFE", "Android application clearable runtime cache", c});
                         continue;
                     }
+                    if (insideProtected) continue; // Never suggest deleting files inside [PROTECTED] personal folders!
+
                     if (c->diagTag == NodeDiagTag::AndroidLeftover) {
-                        findings.push_back({"android_junk_logs", "SAFE", "Detected leftover installer or debug trace file", c});
+                        findings.push_back({"android_junk_logs", "SAFE", "Detected temporary or debug trace log file", c});
                         continue;
                     }
-                    if (c->allocatedBytes < 10LL * 1024 * 1024) continue;
-                    std::string fLow = asciiLower(wideToUtf8(c->name));
+                    if (c->allocatedBytes < kJunkFileThreshold) continue;
+                    std::wstring_view fnW = c->name;
+
+                    if (wideEndsWithIgnoreCaseAscii(fnW, L".log") ||
+                        wideContainsIgnoreCaseAscii(fnW, L".log.") ||
+                        wideEndsWithIgnoreCaseAscii(fnW, L".xlog") ||
+                        wideEndsWithIgnoreCaseAscii(fnW, L".xcrash") ||
+                        wideEndsWithIgnoreCaseAscii(fnW, L".dmp") ||
+                        wideEndsWithIgnoreCaseAscii(fnW, L".tmp") ||
+                        wideEndsWithIgnoreCaseAscii(fnW, L".bak") ||
+                        wideEndsWithIgnoreCaseAscii(fnW, L".old") ||
+                        wideEndsWithIgnoreCaseAscii(fnW, L".crdownload") ||
+                        wideEndsWithIgnoreCaseAscii(fnW, L".part") ||
+                        wideEndsWithIgnoreCaseAscii(fnW, L".downloading") ||
+                        wideEndsWithIgnoreCaseAscii(fnW, L".ushaderprecache")) {
+                        findings.push_back({"logs_and_temp_files", "SAFE", "Large log, crash dump, incomplete download, or temp file", c});
+                        continue;
+                    }
+
+                    if (insideReview || c->allocatedBytes < kMinDiagBytes) continue;
 
                     if (c->allocatedBytes >= 2LL * 1024 * 1024 * 1024 &&
-                        (fLow == "ext4.vhdx" || fLow.find("docker_data.vhdx") != std::string::npos || fLow.find("docker-desktop-data.vhdx") != std::string::npos)) {
+                        (wideEqualsIgnoreCaseAscii(fnW, L"ext4.vhdx") ||
+                         wideContainsIgnoreCaseAscii(fnW, L"docker_data.vhdx") ||
+                         wideContainsIgnoreCaseAscii(fnW, L"docker-desktop-data.vhdx"))) {
                         findings.push_back({"wsl_docker_vhdx", "REVIEW", "WSL2/Docker virtual disk (>= 2 GB); reclaimable via 'wsl --shutdown' + diskpart compact", c});
                         continue;
                     }
 
-                    if (QueryFilter::globMatch(fLow.c_str(), "*.log") ||
-                        QueryFilter::globMatch(fLow.c_str(), "*.dmp") ||
-                        QueryFilter::globMatch(fLow.c_str(), "*.tmp") ||
-                        QueryFilter::globMatch(fLow.c_str(), "*.bak") ||
-                        QueryFilter::globMatch(fLow.c_str(), "*.old") ||
-                        QueryFilter::globMatch(fLow.c_str(), "*.crdownload") ||
-                        QueryFilter::globMatch(fLow.c_str(), "*.ushaderprecache")) {
-                        findings.push_back({"logs_and_temp_files", "SAFE", "Large log, crash dump, incomplete download, or shader cache file", c});
+                    std::wstring_view stemW = stripArchiveExtW(fnW);
+                    if (!stemW.empty() && c->allocatedBytes >= 50LL * 1024 * 1024 && hasSiblingDir(stemW)) {
+                        findings.push_back({"already_extracted_archive", "REVIEW", "Archive already extracted to sibling folder '" + wideToUtf8(stemW) + "'", c});
                         continue;
                     }
 
-                    std::string stem = stripArchiveExt(fLow);
-                    if (!stem.empty() && c->allocatedBytes >= 50LL * 1024 * 1024 && getSiblingDirs().count(stem) > 0) {
-                        findings.push_back({"already_extracted_archive", "REVIEW", "Archive already extracted to sibling folder '" + stem + "'", c});
+                    if (isAndroidRoot && c->allocatedBytes >= kMinDiagBytes && (
+                        wideEndsWithIgnoreCaseAscii(fnW, L".apk") ||
+                        wideEndsWithIgnoreCaseAscii(fnW, L".xapk") ||
+                        wideEndsWithIgnoreCaseAscii(fnW, L".apks") ||
+                        wideEndsWithIgnoreCaseAscii(fnW, L".exe") ||
+                        wideEndsWithIgnoreCaseAscii(fnW, L".msi"))) {
+                        findings.push_back({"mobile_installers", "REVIEW", "Installer package on phone storage (>= 10 MB) — safe to delete if already installed/transferred", c});
                         continue;
                     }
-
+                    if (isAndroidRoot && c->allocatedBytes >= 20LL * 1024 * 1024 && (
+                        wideEndsWithIgnoreCaseAscii(fnW, L".zip") ||
+                        wideEndsWithIgnoreCaseAscii(fnW, L".rar") ||
+                        wideEndsWithIgnoreCaseAscii(fnW, L".7z") ||
+                        wideEndsWithIgnoreCaseAscii(fnW, L".tar") ||
+                        wideEndsWithIgnoreCaseAscii(fnW, L".iso") ||
+                        wideEndsWithIgnoreCaseAscii(fnW, L".obb"))) {
+                        findings.push_back({"mobile_large_archives", "REVIEW", "Large archive or package on mobile storage (>= 20 MB)", c});
+                        continue;
+                    }
                     if (c->allocatedBytes >= 100LL * 1024 * 1024 && (
-                        QueryFilter::globMatch(fLow.c_str(), "*.iso") ||
-                        QueryFilter::globMatch(fLow.c_str(), "*.zip") ||
-                        QueryFilter::globMatch(fLow.c_str(), "*.7z") ||
-                        QueryFilter::globMatch(fLow.c_str(), "*.rar") ||
-                        QueryFilter::globMatch(fLow.c_str(), "*.tar") ||
-                        QueryFilter::globMatch(fLow.c_str(), "*.tar.gz") ||
-                        QueryFilter::globMatch(fLow.c_str(), "*.whl") ||
-                        QueryFilter::globMatch(fLow.c_str(), "*.conda") ||
-                        QueryFilter::globMatch(fLow.c_str(), "*.msi") ||
-                        QueryFilter::globMatch(fLow.c_str(), "*.pdb") ||
-                        QueryFilter::globMatch(fLow.c_str(), "*setup*.exe") ||
-                        QueryFilter::globMatch(fLow.c_str(), "*install*.exe"))) {
+                        wideEndsWithIgnoreCaseAscii(fnW, L".iso") ||
+                        wideEndsWithIgnoreCaseAscii(fnW, L".zip") ||
+                        wideEndsWithIgnoreCaseAscii(fnW, L".7z") ||
+                        wideEndsWithIgnoreCaseAscii(fnW, L".rar") ||
+                        wideEndsWithIgnoreCaseAscii(fnW, L".tar") ||
+                        wideEndsWithIgnoreCaseAscii(fnW, L".tar.gz") ||
+                        wideEndsWithIgnoreCaseAscii(fnW, L".whl") ||
+                        wideEndsWithIgnoreCaseAscii(fnW, L".conda") ||
+                        wideEndsWithIgnoreCaseAscii(fnW, L".msi") ||
+                        wideEndsWithIgnoreCaseAscii(fnW, L".apk") ||
+                        wideEndsWithIgnoreCaseAscii(fnW, L".pdb") ||
+                        (wideEndsWithIgnoreCaseAscii(fnW, L".exe") &&
+                         (wideContainsIgnoreCaseAscii(fnW, L"setup") || wideContainsIgnoreCaseAscii(fnW, L"install"))))) {
                         findings.push_back({"large_archives_installers", "REVIEW", "Large archive, wheel package, debug symbol, or installer (>= 100 MB)", c});
                         continue;
                     }
 
-                    if (c->allocatedBytes >= 250LL * 1024 * 1024) {
+                    if (c->allocatedBytes >= kStaleFileThreshold) {
                         uint64_t modTicks = fileTimeToTicks(c->modifiedAt);
                         uint64_t ageDays = (nowTicks > modTicks && modTicks > 0) ? ((nowTicks - modTicks) / kDayTicks) : 0;
                         if (ageDays >= 180) {
-                            findings.push_back({"stale_large_files", "REVIEW", "Large file (>= 250 MB) unmodified for > 6 months", c});
+                            findings.push_back({"stale_large_files", "REVIEW",
+                                isAndroidRoot ? "Large mobile file (>= 50 MB) unmodified for > 6 months"
+                                              : "Large file (>= 250 MB) unmodified for > 6 months", c});
                         }
                     }
                 } else {
-                    self(self, c);
+                    self(self, c, false, insideProtected, insideReview);
                 }
             }
         };
 
-        inspectNode(inspectNode, root);
+        inspectNode(inspectNode, root, true, false, false);
         std::sort(findings.begin(), findings.end(), [](const CleanupFinding& a, const CleanupFinding& b) {
             return a.node->allocatedBytes > b.node->allocatedBytes;
         });
+        if (outProtected) {
+            std::sort(outProtected->begin(), outProtected->end(), [](const CleanupFinding& a, const CleanupFinding& b) {
+                return a.node->allocatedBytes > b.node->allocatedBytes;
+            });
+        }
         return findings;
     }
 
     // 4. Smart Space Cleanup Diagnostic Analyzer
     static void renderAnalyze(const FsNode* root, const RenderOptions& opts, std::ostream& out = std::cout, const ScanSummary* summary = nullptr) {
         if (!root) return;
-        auto findings = collectDiagnosticCandidates(root);
+        bool hasHardLinks = (summary != nullptr && summary->hardLinksDeduped > 0);
+        std::vector<CleanupFinding> protectedPaths;
+        auto findings = collectDiagnosticCandidates(root, hasHardLinks, &protectedPaths);
 
         int64_t safeSum = 0;
         int64_t reviewSum = 0;
+        int64_t protectedSum = 0;
+        std::unordered_set<const FsNode*> reviewNodes;
         for (const auto& f : findings) {
-            if (f.tier == "SAFE") safeSum += f.node->allocatedBytes;
-            else reviewSum += f.node->allocatedBytes;
+            if (f.tier == "SAFE") {
+                safeSum += f.node->allocatedBytes;
+            } else {
+                reviewSum += f.node->allocatedBytes;
+                reviewNodes.insert(f.node);
+            }
         }
+        // Prevent double-counting when a SAFE child (e.g. MicroMsg\xlog) lives inside a REVIEW parent (MicroMsg)
+        if (!reviewNodes.empty()) {
+            for (const auto& f : findings) {
+                if (f.tier != "SAFE") continue;
+                for (const FsNode* p = f.node->parent; p != nullptr; p = p->parent) {
+                    if (reviewNodes.count(p) > 0) {
+                        reviewSum = (std::max)(int64_t(0), reviewSum - f.node->allocatedBytes);
+                        break;
+                    }
+                }
+            }
+        }
+        for (const auto& p : protectedPaths) {
+            protectedSum += p.node->allocatedBytes;
+        }
+
+        bool isMtpRoot = wideStartsWithIgnoreCaseAscii(root->name, L"[mtp:") ||
+                         wideStartsWithIgnoreCaseAscii(root->name, L"[wpd:");
+        int64_t unaccountedPrivate = (isMtpRoot && root->isVolume()) ? root->unaccountedSystemBytes() : 0;
 
         if (opts.jsonOutput) {
             out << "{\n  \"root\": \"" << escapeJson(wideToUtf8(root->fullPath())) << "\",\n"
@@ -542,7 +821,16 @@ public:
                 << "  \"safeReclaimableFormatted\": \"" << humanBytes(safeSum) << "\",\n"
                 << "  \"reviewReclaimableBytes\": " << reviewSum << ",\n"
                 << "  \"reviewReclaimableFormatted\": \"" << humanBytes(reviewSum) << "\",\n"
-                << "  \"candidates\": [\n";
+                << "  \"protectedPersonalBytes\": " << protectedSum << ",\n"
+                << "  \"protectedPersonalFormatted\": \"" << humanBytes(protectedSum) << "\",\n";
+            if (unaccountedPrivate > 1024LL * 1024 * 1024) {
+                out << "  \"unaccountedPrivateBytes\": " << unaccountedPrivate << ",\n"
+                    << "  \"unaccountedPrivateFormatted\": \"" << humanBytes(unaccountedPrivate) << "\",\n"
+                    << "  \"visibilityNote\": \"No-ADB MTP mode can only access shared user storage (/sdcard). "
+                    << humanBytes(unaccountedPrivate)
+                    << " resides in private Android /data/data & /data/app partitions (or deeper unscanned folders). Switch to ADB mode ('adb:0') for 100% per-app data & cache visibility.\",\n";
+            }
+            out << "  \"candidates\": [\n";
             size_t limit = (opts.topLimit > 0 && static_cast<int>(findings.size()) > opts.topLimit)
                 ? static_cast<size_t>(opts.topLimit) : findings.size();
             for (size_t i = 0; i < limit; ++i) {
@@ -558,6 +846,17 @@ public:
                     << "\", \"fileUri\": \"" << escapeJson(pathToFileUri(fullP)) << "\"}"
                     << (i + 1 < limit ? "," : "") << "\n";
             }
+            out << "  ],\n  \"protectedPaths\": [\n";
+            for (size_t i = 0; i < protectedPaths.size(); ++i) {
+                const auto& p = protectedPaths[i];
+                std::wstring fullP = p.node->fullPath();
+                out << "    {\"tier\": \"PROTECTED\", \"category\": \"" << p.category
+                    << "\", \"reason\": \"" << escapeJson(p.rationale)
+                    << "\", \"allocatedBytes\": " << p.node->allocatedBytes
+                    << ", \"allocatedFormatted\": \"" << humanBytes(p.node->allocatedBytes)
+                    << "\", \"path\": \"" << escapeJson(wideToUtf8(fullP)) << "\"}"
+                    << (i + 1 < protectedPaths.size() ? "," : "") << "\n";
+            }
             out << "  ]";
             emitTelemetryJson(summary, out, 2);
             out << "\n}\n";
@@ -569,6 +868,9 @@ public:
         out << " Scanned Root            : " << wideToUtf8(root->fullPath()) << " [" << humanBytes(root->allocatedBytes) << "]\n";
         out << " Safe-to-Clean Estimate  : " << humanBytes(safeSum) << "\n";
         out << " Review-Needed Estimate  : " << humanBytes(reviewSum) << "\n";
+        if (protectedSum > 0) {
+            out << " Protected Personal Data : " << humanBytes(protectedSum) << " (Guarded — excluded from cleanup)\n";
+        }
         out << "================================================================================\n";
 
         if (root->isVolume() && root->volumeTotalBytes > 0) {
@@ -577,31 +879,50 @@ public:
             int64_t pctFree = (totalCap > 0) ? (freeSpc * 100 / totalCap) : 0;
             out << " Volume Capacity         : " << humanBytes(totalCap)
                 << " | Free: " << humanBytes(freeSpc) << " (" << pctFree << "% free)\n";
+            if (unaccountedPrivate > 1024LL * 1024 * 1024) {
+                out << " [MTP Visibility Note]   : " << humanBytes(unaccountedPrivate)
+                    << " is inside private Android /data/data & /data/app partitions (OS-hidden over MTP).\n"
+                    << "                           Run without '--scan-depth' for full /sdcard depth, or use ADB mode ('adb:0') for 100% app breakdown.\n";
+            }
         }
         if (findings.empty()) {
             out << " No cleanup candidates exceeding thresholds were found in this path.\n";
-            return;
+        } else {
+            size_t limit = (opts.topLimit > 0 && static_cast<int>(findings.size()) > opts.topLimit)
+                ? static_cast<size_t>(opts.topLimit) : findings.size();
+            for (size_t i = 0; i < limit; ++i) {
+                const auto& f = findings[i];
+                char buf[128];
+                std::snprintf(buf, sizeof(buf), "[%-6s] %11s  %-26s  ",
+                    f.tier.c_str(), humanBytes(f.node->allocatedBytes).c_str(), f.category.c_str());
+                out << buf << wideToUtf8(f.node->fullPath()) << "\n"
+                    << "         Reason: " << f.rationale << " (Modified: " << formatDateYMD(f.node->modifiedAt) << ")\n";
+            }
         }
-        size_t limit = (opts.topLimit > 0 && static_cast<int>(findings.size()) > opts.topLimit)
-            ? static_cast<size_t>(opts.topLimit) : findings.size();
-        for (size_t i = 0; i < limit; ++i) {
-            const auto& f = findings[i];
-            char buf[128];
-            std::snprintf(buf, sizeof(buf), "[%-6s] %11s  %-26s  ",
-                f.tier.c_str(), humanBytes(f.node->allocatedBytes).c_str(), f.category.c_str());
-            out << buf << wideToUtf8(f.node->fullPath()) << "\n"
-                << "         Reason: " << f.rationale << " (Modified: " << formatDateYMD(f.node->modifiedAt) << ")\n";
+        if (!protectedPaths.empty()) {
+            out << "\n--- Protected Personal Directories (Guarded from AI Auto-Cleanup) ---\n";
+            for (const auto& p : protectedPaths) {
+                char buf[128];
+                std::snprintf(buf, sizeof(buf), "[PROTECT] %10s  %-26s  ",
+                    humanBytes(p.node->allocatedBytes).c_str(), p.category.c_str());
+                out << buf << wideToUtf8(p.node->fullPath()) << "\n"
+                    << "          Reason: " << p.rationale << "\n";
+            }
         }
     }
 
     // 5. Generate Clickable Markdown Cleanup Report (`allocsight report <path> -o report.md`)
-    static void renderMarkdownReport(const FsNode* root, const RenderOptions& opts, std::ostream& out = std::cout) {
+    static void renderMarkdownReport(const FsNode* root, const RenderOptions& opts, std::ostream& out = std::cout, const ScanSummary* summary = nullptr) {
         if (!root) return;
-        auto findings = collectDiagnosticCandidates(root);
+        bool hasHardLinks = (summary != nullptr && summary->hardLinksDeduped > 0);
+        std::vector<CleanupFinding> protectedList;
+        auto findings = collectDiagnosticCandidates(root, hasHardLinks, &protectedList);
 
         int64_t safeSum = 0;
         int64_t reviewSum = 0;
+        int64_t protectedSum = 0;
         std::vector<CleanupFinding> safeList, reviewList;
+        std::unordered_set<const FsNode*> reviewNodes;
         for (const auto& f : findings) {
             if (f.tier == "SAFE") {
                 safeSum += f.node->allocatedBytes;
@@ -609,7 +930,21 @@ public:
             } else {
                 reviewSum += f.node->allocatedBytes;
                 reviewList.push_back(f);
+                reviewNodes.insert(f.node);
             }
+        }
+        if (!reviewNodes.empty()) {
+            for (const auto& f : safeList) {
+                for (const FsNode* p = f.node->parent; p != nullptr; p = p->parent) {
+                    if (reviewNodes.count(p) > 0) {
+                        reviewSum = (std::max)(int64_t(0), reviewSum - f.node->allocatedBytes);
+                        break;
+                    }
+                }
+            }
+        }
+        for (const auto& p : protectedList) {
+            protectedSum += p.node->allocatedBytes;
         }
 
         std::wstring rootP = root->fullPath();
@@ -620,7 +955,11 @@ public:
             out << "- **Volume Capacity**: `" << humanBytes(root->volumeTotalBytes) << "` | **Free Space**: `" << humanBytes(root->volumeFreeBytes) << "`\n";
         }
         out << "- **Safe-to-Reclaim Estimate (`[SAFE]`)**: **`" << humanBytes(safeSum) << "`**\n";
-        out << "- **Review-Required Estimate (`[REVIEW]`)**: **`" << humanBytes(reviewSum) << "`**\n\n";
+        out << "- **Review-Required Estimate (`[REVIEW]`)**: **`" << humanBytes(reviewSum) << "`**\n";
+        if (protectedSum > 0) {
+            out << "- **Protected Personal Data (`[PROTECTED]`)**: **`" << humanBytes(protectedSum) << "`** _(Guarded — excluded from cleanup)_\n";
+        }
+        out << "\n";
 
         auto emitTable = [&](const std::string& title, const std::vector<CleanupFinding>& list) {
             out << "## " << title << "\n\n";
@@ -654,8 +993,11 @@ public:
             out << "\n";
         };
 
-        emitTable("1. Safe-to-Clean Candidates (Caches, Temp Directories, Logs & Crash Dumps)", safeList);
-        emitTable("2. Review-Required Candidates (Extracted Archives, Duplicate Folders, Build Artifacts & Stale Files)", reviewList);
+        emitTable("1. Safe-to-Clean Candidates (Caches, Temp Directories, Orphaned OBBs, Logs & Trash)", safeList);
+        emitTable("2. Review-Required Candidates (Messenger Media, Installers, Orphaned App Data & Stale Files)", reviewList);
+        if (!protectedList.empty()) {
+            emitTable("3. Protected Personal Directories (Guarded — DO NOT Auto-Delete)", protectedList);
+        }
     }
 
 private:
@@ -664,15 +1006,28 @@ private:
         std::vector<const FsNode*>& out,
         bool filesOnly,
         bool dirsOnly,
-        bool isRoot
+        bool isRoot,
+        int64_t minBytes = 0,
+        bool useLogical = false,
+        bool canPrune = false
     ) {
         if (!isRoot) {
-            if (filesOnly && node->isFile()) out.push_back(node);
-            else if (dirsOnly && node->isDirectory()) out.push_back(node);
-            else if (!filesOnly && !dirsOnly) out.push_back(node);
+            int64_t sz = metricBytes(node, useLogical);
+            if (sz >= minBytes) {
+                if (filesOnly && node->isFile()) out.push_back(node);
+                else if (dirsOnly && node->isDirectory()) out.push_back(node);
+                else if (!filesOnly && !dirsOnly) out.push_back(node);
+            }
         }
         for (const auto& c : node->children) {
-            gatherNodes(c, out, filesOnly, dirsOnly, false);
+            if (c->isContainer()) {
+                if (canPrune && minBytes > 0 && metricBytes(c, useLogical) < minBytes) continue;
+                gatherNodes(c, out, filesOnly, dirsOnly, false, minBytes, useLogical, canPrune);
+            } else if (!dirsOnly) {
+                if (metricBytes(c, useLogical) >= minBytes) {
+                    out.push_back(c);
+                }
+            }
         }
     }
 

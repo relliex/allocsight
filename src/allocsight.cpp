@@ -9,6 +9,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <shellapi.h>
 #include <propidl.h>
 #include <portabledevice.h>
 #include <portabledeviceapi.h>
@@ -16,14 +17,209 @@
 
 #include "alloc_types.hpp"
 #include "alloc_scanner.hpp"
+#include "alloc_mft.hpp"
 #include "alloc_wpd.hpp"
 #include "alloc_adb.hpp"
 #include "alloc_filter.hpp"
 #include "alloc_views.hpp"
 #include <chrono>
 #include <fstream>
+#include <thread>
 
 using namespace allocsight;
+
+enum class PcEntryMode : uint8_t {
+    Auto = 0,     // Elevated NTFS volume root -> MFT; otherwise Win32 NT relative handles
+    NonAdmin = 1, // Explicit Non-Admin Win32 NT relative-handle engine (zero UAC)
+    Admin = 2,    // Explicit Admin mode (NTFS $MFT on NTFS volumes, SeBackupPrivilege Win32 elsewhere)
+    Mft = 3       // Explicit Admin NTFS Raw $MFT engine (even on subdirectories)
+};
+
+enum class MobileEntryMode : uint8_t {
+    Auto = 0,     // Prefer online ADB if available, otherwise No-ADB WPD/MTP
+    Adb = 1,      // Explicit ADB Mode (dumpsys diskstats + concurrent on-device /sdcard scan)
+    NoAdbMtp = 2  // Explicit No-ADB Mode (WPD/MTP bulk property scanner, zero USB debugging)
+};
+
+static std::wstring quoteWin32Arg(const std::wstring& arg) {
+    if (!arg.empty() && arg.find_first_of(L" \t\n\v\"") == std::wstring::npos) {
+        return arg;
+    }
+    std::wstring out;
+    out.reserve(arg.size() + 4);
+    out.push_back(L'"');
+    for (size_t i = 0; i < arg.size(); ++i) {
+        size_t backslashes = 0;
+        while (i < arg.size() && arg[i] == L'\\') {
+            ++backslashes;
+            ++i;
+        }
+        if (i == arg.size()) {
+            // Escape all trailing backslashes so they don't escape the closing quote
+            out.append(backslashes * 2, L'\\');
+            break;
+        } else if (arg[i] == L'"') {
+            out.append(backslashes * 2 + 1, L'\\');
+            out.push_back(L'"');
+        } else {
+            out.append(backslashes, L'\\');
+            out.push_back(arg[i]);
+        }
+    }
+    out.push_back(L'"');
+    return out;
+}
+
+static bool relayTempFileToStream(const std::wstring& path, FILE* dst) {
+    std::ifstream in(path.c_str(), std::ios::binary);
+    if (!in) return false;
+    char buf[65536];
+    while (in) {
+        in.read(buf, sizeof(buf));
+        std::streamsize got = in.gcount();
+        if (got > 0) {
+            std::fwrite(buf, 1, static_cast<size_t>(got), dst);
+        }
+    }
+    std::fflush(dst);
+    return true;
+}
+
+// Launch an elevated child via official Windows UAC prompt (ShellExecuteExW "runas") and relay
+// its stdout, stderr, and exit code seamlessly back to the calling terminal / AI agent.
+static int runSelfElevatedWithUac(
+    const std::vector<std::wstring>& origArgs,
+    bool jsonMode,
+    bool quietMode,
+    std::ostream* errOut)
+{
+    wchar_t exeBuf[MAX_PATH]{};
+    DWORD exeLen = GetModuleFileNameW(nullptr, exeBuf, MAX_PATH);
+    if (exeLen == 0 || exeLen >= MAX_PATH) {
+        if (jsonMode) {
+            (errOut ? *errOut : std::cout) << "{\"error\": \"Failed to resolve executable path for UAC elevation.\", \"requiresAdmin\": true}\n";
+        } else {
+            std::cerr << "[ERROR] Failed to resolve executable path for UAC elevation.\n";
+        }
+        return 1;
+    }
+
+    wchar_t tmpDir[MAX_PATH]{};
+    DWORD tmpLen = GetTempPathW(MAX_PATH, tmpDir);
+    if (tmpLen == 0 || tmpLen >= MAX_PATH) {
+        if (jsonMode) {
+            (errOut ? *errOut : std::cout) << "{\"error\": \"Failed to resolve TEMP directory for UAC relay.\", \"requiresAdmin\": true}\n";
+        } else {
+            std::cerr << "[ERROR] Failed to resolve TEMP directory for UAC relay.\n";
+        }
+        return 1;
+    }
+
+    wchar_t cwdBuf[32768]{};
+    DWORD cwdLen = GetCurrentDirectoryW(32768, cwdBuf);
+    std::wstring callerCwd = (cwdLen > 0 && cwdLen < 32768) ? std::wstring(cwdBuf, cwdLen) : L"";
+
+    std::wstring prefix = std::wstring(tmpDir) + L"allocsight_uac_" +
+                          std::to_wstring(GetCurrentProcessId()) + L"_" +
+                          std::to_wstring(GetTickCount64());
+    std::wstring outFile = prefix + L"_out.tmp";
+    std::wstring errFile = prefix + L"_err.tmp";
+
+    // Pre-create temp relay files so paths are guaranteed valid and writable
+    HANDLE hOutTmp = CreateFileW(outFile.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                 nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_TEMPORARY, nullptr);
+    HANDLE hErrTmp = CreateFileW(errFile.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                 nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_TEMPORARY, nullptr);
+    if (hOutTmp != INVALID_HANDLE_VALUE) CloseHandle(hOutTmp);
+    if (hErrTmp != INVALID_HANDLE_VALUE) CloseHandle(hErrTmp);
+
+    struct TempCleanup {
+        std::wstring a, b;
+        ~TempCleanup() {
+            if (!a.empty()) DeleteFileW(a.c_str());
+            if (!b.empty()) DeleteFileW(b.c_str());
+        }
+    } cleanup{outFile, errFile};
+
+    std::wstring params;
+    params += L"--internal-uac-out " + quoteWin32Arg(outFile);
+    params += L" --internal-uac-err " + quoteWin32Arg(errFile);
+    if (!callerCwd.empty()) {
+        params += L" --internal-uac-cwd " + quoteWin32Arg(callerCwd);
+    }
+    for (const auto& a : origArgs) {
+        params.push_back(L' ');
+        params += quoteWin32Arg(a);
+    }
+
+    if (!jsonMode && !quietMode) {
+        std::cerr << "[AllocSight] Requesting Windows Administrator (UAC) confirmation... Please approve the prompt.\n";
+        std::cerr.flush();
+    }
+
+    SHELLEXECUTEINFOW sei{};
+    sei.cbSize       = sizeof(sei);
+    sei.fMask        = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI;
+    sei.hwnd         = GetConsoleWindow();
+    sei.lpVerb       = L"runas";
+    sei.lpFile       = exeBuf;
+    sei.lpParameters = params.c_str();
+    sei.lpDirectory  = callerCwd.empty() ? nullptr : callerCwd.c_str();
+    sei.nShow        = SW_HIDE;
+
+    if (!ShellExecuteExW(&sei) || !sei.hProcess) {
+        DWORD err = GetLastError();
+        bool cancelled = (err == ERROR_CANCELLED);
+        std::string msg = cancelled
+            ? "Windows UAC elevation prompt was declined by the user. Re-run with '--non-admin' for standard scanning."
+            : ("Failed to launch elevated AllocSight process via UAC (Win32 error " + std::to_string(err) + ").");
+        if (jsonMode) {
+            (errOut ? *errOut : std::cout)
+                << "{\"error\": \"" << escapeJson(msg) << "\", \"requiresAdmin\": true, \"uacCancelled\": "
+                << (cancelled ? "true" : "false") << "}\n";
+        } else {
+            std::cerr << "[ERROR] " << msg << "\n";
+        }
+        return 1;
+    }
+
+    // Wait for elevated child while respecting Ctrl+C cancellation
+    while (true) {
+        DWORD wr = WaitForSingleObject(sei.hProcess, 50);
+        if (wr == WAIT_OBJECT_0) break;
+        if (g_cancelRequested.load(std::memory_order_relaxed)) {
+            TerminateProcess(sei.hProcess, 1);
+            WaitForSingleObject(sei.hProcess, 1000);
+            break;
+        }
+    }
+
+    DWORD exitCode = 1;
+    GetExitCodeProcess(sei.hProcess, &exitCode);
+    CloseHandle(sei.hProcess);
+
+    relayTempFileToStream(errFile, stderr);
+    relayTempFileToStream(outFile, stdout);
+    return static_cast<int>(exitCode);
+}
+
+static bool isUnifiedMobileTarget(std::wstring_view p) {
+    while (!p.empty() && (p.front() == L' ' || p.front() == L'"' || p.front() == L'\'')) p.remove_prefix(1);
+    while (!p.empty() && (p.back() == L' ' || p.back() == L'"' || p.back() == L'\'')) p.remove_suffix(1);
+    return wideEqualsIgnoreCaseAscii(p, L"mobile") ||
+           wideEqualsIgnoreCaseAscii(p, L"phone") ||
+           wideStartsWithIgnoreCaseAscii(p, L"mobile:") ||
+           wideStartsWithIgnoreCaseAscii(p, L"phone:");
+}
+
+static std::wstring extractMobileRest(std::wstring_view p) {
+    while (!p.empty() && (p.front() == L' ' || p.front() == L'"' || p.front() == L'\'')) p.remove_prefix(1);
+    while (!p.empty() && (p.back() == L' ' || p.back() == L'"' || p.back() == L'\'')) p.remove_suffix(1);
+    size_t colon = p.find(L':');
+    if (colon == std::wstring_view::npos) return L"0";
+    std::wstring_view rest = p.substr(colon + 1);
+    return rest.empty() ? L"0" : std::wstring(rest);
+}
 
 static bool parseSizeOption(const std::string& raw, int64_t& outBytes) {
     std::string low = asciiLower(trimWhitespace(raw));
@@ -55,17 +251,26 @@ static bool isKnownCommand(const std::string& s) {
 static void printBannerHelp() {
     std::cout <<
 R"(================================================================================
- AllocSight v1.1.3 - High-Concurrency Disk Allocation & AI Space Cleanup CLI
+ AllocSight v1.2.0 - High-Concurrency Disk Allocation & AI Space Cleanup CLI
  License: MIT (Zero-Dependency Native Win32 C++17 Implementation)
 ================================================================================
 
 USAGE:
-  allocsight drives                         List all logical volumes & capacity
+  allocsight drives                         List logical volumes (& mobile devices with --unlocaldisk)
   allocsight tree       <path> [options]    Hierarchical cluster-allocation tree
   allocsight top        <path> [options]    Top-N largest files & directories
   allocsight categories <path> [options]    Breakdown by AI/dev categories & exts
   allocsight analyze    <path> [options]    Smart cleanup & redundancy diagnostic
   allocsight report     <path> [options]    Generate clickable Markdown report
+
+DUAL ENTRY MODES (PC & MOBILE):
+  PC Mode 1 (Non-Admin)  : --non-admin        Native Win32 NT relative-handle engine (zero UAC)
+  PC Mode 2 (Admin/MFT)  : --admin | --mft    Auto-requests UAC elevation -> Raw NTFS $MFT DMA
+                           (add --no-elevate to fail without prompting UAC in headless CI)
+  Mobile Mode 1 (ADB)    : "adb:0"  | --adb   Deep Android storage (diskstats + on-device /sdcard)
+  Mobile Mode 2 (No-ADB) : "mtp:0" / "wpd:0" | --no-adb   Bulk WPD/MTP scanner (zero USB debugging)
+  Unified Mobile Target  : "mobile:0" --unlocaldisk [--adb | --no-adb] (auto-picks ADB else MTP)
+  Unified Flag           : --mode <auto|non-admin|admin|mft|adb|no-adb|mtp>
 
 OPTIONS:
   -f, --filter "<expr>"    Filter expression (e.g. "*.whl;>100mb;dir:node_modules")
@@ -73,15 +278,15 @@ OPTIONS:
       --scan-depth <N>     Limit directory traversal depth during scan (default: unlimited)
   -n, --top <N>            Max items per level or list (default: 20)
   -m, --min-size <size>    Minimum allocated size to display (e.g. 50mb, 1gb)
-  -t, --threads <N>        Worker threads for parallel Win32 scan (default: auto)
+  -t, --threads <N>        Worker threads for parallel Win32/MFT scan (default: auto)
   -o, --output <file>      Write output (e.g. Markdown report or JSON) to file
       --files              Include only regular files in top/tree
       --folders            Include only directories in top/tree
-      --ads                Inspect NTFS Alternate Data Streams (FindFirstStreamW)
-      --hardlinks          Deduplicate NTFS hard links (prevents WinSxS double counting)
+      --ads                Inspect NTFS Alternate Data Streams (FindFirstStreamW / MFT $DATA)
+      --hardlinks          Deduplicate NTFS hard links (0-CreateFileW FileId / MFT links)
       --logical            Rank/display by logical size instead of cluster size
-      --unlocaldisk        Enable scanning portable devices (MTP/WPD or Android ADB)
-  -j, --json               Emit structured JSON (with file:/// URIs) for AI agents
+      --unlocaldisk        Enable scanning portable devices (ADB Mode or No-ADB MTP Mode)
+  -j, --json               Emit structured JSON (with telemetry & file:/// URIs) for AI agents
   -q, --quiet              Suppress stderr scan telemetry summary
 
 FILTER SYNTAX EXAMPLES:
@@ -105,8 +310,43 @@ int wmain(int argc, wchar_t* argv[]) {
     }
 
     std::vector<std::wstring> args;
+    std::wstring uacOutFile, uacErrFile, uacCwd;
+    bool isUacChild = false;
+
+    // Strip internal UAC relay arguments first and restore caller CWD + stdout/stderr capture
     for (int i = 1; i < argc; ++i) {
-        args.emplace_back(argv[i]);
+        std::wstring w(argv[i]);
+        if (w == L"--internal-uac-out" && i + 1 < argc) {
+            uacOutFile = argv[++i];
+            isUacChild = true;
+        } else if (w == L"--internal-uac-err" && i + 1 < argc) {
+            uacErrFile = argv[++i];
+            isUacChild = true;
+        } else if (w == L"--internal-uac-cwd" && i + 1 < argc) {
+            uacCwd = argv[++i];
+            isUacChild = true;
+        } else {
+            args.push_back(std::move(w));
+        }
+    }
+
+    if (isUacChild) {
+        if (!uacCwd.empty()) {
+            SetCurrentDirectoryW(uacCwd.c_str());
+        }
+        if (!uacOutFile.empty()) {
+            FILE* f = nullptr;
+            _wfreopen_s(&f, uacOutFile.c_str(), L"wb", stdout);
+        }
+        if (!uacErrFile.empty()) {
+            FILE* f = nullptr;
+            _wfreopen_s(&f, uacErrFile.c_str(), L"wb", stderr);
+        }
+    }
+
+    if (args.empty()) {
+        printBannerHelp();
+        return 0;
     }
 
     ScanConfig scanCfg{};
@@ -116,6 +356,9 @@ int wmain(int argc, wchar_t* argv[]) {
     std::vector<std::wstring> positional;
     bool unlocalDisk = false;
     bool endOfFlags = false;
+    bool allowUacElevate = true;
+    PcEntryMode pcMode = PcEntryMode::Auto;
+    MobileEntryMode mobileMode = MobileEntryMode::Auto;
 
     // Pre-scan for -j/--json so version and argument validation errors also emit structured JSON
     for (size_t idx = 0; idx < args.size(); ++idx) {
@@ -128,7 +371,7 @@ int wmain(int argc, wchar_t* argv[]) {
         if (a == "-f" || a == "--filter" || a == "-d" || a == "--depth" ||
             a == "--scan-depth" || a == "-n" || a == "--top" ||
             a == "-m" || a == "--min-size" || a == "-t" || a == "--threads" ||
-            a == "-o" || a == "--output") {
+            a == "-o" || a == "--output" || a == "--mode") {
             ++idx;
         }
     }
@@ -140,17 +383,20 @@ int wmain(int argc, wchar_t* argv[]) {
     }
     if (firstArg == "version" || firstArg == "-v" || firstArg == "--version") {
         if (renderOpts.jsonOutput) {
-            std::cout << "{\"name\": \"AllocSight\", \"version\": \"1.1.3\", \"license\": \"MIT\"}\n";
+            std::cout << "{\"name\": \"AllocSight\", \"version\": \"1.2.0\", \"license\": \"MIT\", \"isAdmin\": "
+                      << (isProcessElevated() ? "true" : "false") << "}\n";
         } else {
-            std::cout << "AllocSight v1.1.3 (MIT License)\n";
+            std::cout << "AllocSight v1.2.0 (MIT License)\n";
         }
         return 0;
     }
 
-    auto emitCliError = [&](const std::string& msg, std::ostream* out = nullptr) {
+    auto emitCliError = [&](const std::string& msg, std::ostream* out = nullptr, bool requiresAdmin = false) {
         if (renderOpts.jsonOutput) {
             std::ostream& target = out ? *out : std::cout;
-            target << "{\"error\": \"" << escapeJson(msg) << "\"}\n";
+            target << "{\"error\": \"" << escapeJson(msg) << "\"";
+            if (requiresAdmin) target << ", \"requiresAdmin\": true";
+            target << "}\n";
         } else {
             std::cerr << "[ERROR] " << msg << "\n";
         }
@@ -177,9 +423,10 @@ int wmain(int argc, wchar_t* argv[]) {
         }
         if (!endOfFlags && (a == "-v" || a == "--version")) {
             if (renderOpts.jsonOutput) {
-                std::cout << "{\"name\": \"AllocSight\", \"version\": \"1.1.3\", \"license\": \"MIT\"}\n";
+                std::cout << "{\"name\": \"AllocSight\", \"version\": \"1.2.0\", \"license\": \"MIT\", \"isAdmin\": "
+                          << (isProcessElevated() ? "true" : "false") << "}\n";
             } else {
-                std::cout << "AllocSight v1.1.3 (MIT License)\n";
+                std::cout << "AllocSight v1.2.0 (MIT License)\n";
             }
             return 0;
         }
@@ -229,6 +476,42 @@ int wmain(int argc, wchar_t* argv[]) {
         } else if (!endOfFlags && (a == "-o" || a == "--output")) {
             if (!requireValue(idx, a)) return 1;
             outputPath = args[idx];
+        } else if (!endOfFlags && a == "--mode") {
+            if (!requireValue(idx, a)) return 1;
+            std::string mv = asciiLower(trimWhitespace(wideToUtf8(args[idx])));
+            if (mv == "auto") {
+                pcMode = PcEntryMode::Auto;
+                mobileMode = MobileEntryMode::Auto;
+            } else if (mv == "non-admin" || mv == "nonadmin" || mv == "standard" || mv == "win32") {
+                pcMode = PcEntryMode::NonAdmin;
+            } else if (mv == "admin") {
+                pcMode = PcEntryMode::Admin;
+            } else if (mv == "mft") {
+                pcMode = PcEntryMode::Mft;
+            } else if (mv == "adb") {
+                mobileMode = MobileEntryMode::Adb;
+                unlocalDisk = true;
+            } else if (mv == "no-adb" || mv == "noadb" || mv == "mtp" || mv == "wpd") {
+                mobileMode = MobileEntryMode::NoAdbMtp;
+                unlocalDisk = true;
+            } else {
+                emitCliError("Invalid --mode value '" + mv + "' (expected: auto, non-admin, admin, mft, adb, no-adb, mtp).");
+                return 1;
+            }
+        } else if (!endOfFlags && (a == "--non-admin" || a == "--standard")) {
+            pcMode = PcEntryMode::NonAdmin;
+        } else if (!endOfFlags && a == "--admin") {
+            pcMode = PcEntryMode::Admin;
+        } else if (!endOfFlags && a == "--mft") {
+            pcMode = PcEntryMode::Mft;
+        } else if (!endOfFlags && a == "--no-elevate") {
+            allowUacElevate = false;
+        } else if (!endOfFlags && a == "--adb") {
+            mobileMode = MobileEntryMode::Adb;
+            unlocalDisk = true;
+        } else if (!endOfFlags && (a == "--no-adb" || a == "--mtp" || a == "--wpd")) {
+            mobileMode = MobileEntryMode::NoAdbMtp;
+            unlocalDisk = true;
         } else if (!endOfFlags && a == "--files") {
             renderOpts.filesOnly = true;
         } else if (!endOfFlags && (a == "--folders" || a == "--dirs")) {
@@ -264,87 +547,210 @@ int wmain(int argc, wchar_t* argv[]) {
 
     std::ofstream fileOut;
     std::ostream* outStream = &std::cout;
-    if (!outputPath.empty()) {
-        fileOut.open(outputPath.c_str(), std::ios::out | std::ios::binary | std::ios::trunc);
-        if (!fileOut) {
-            emitCliError("Cannot open output file: " + wideToUtf8(outputPath));
-            return 1;
+    auto openOutputIfRequested = [&]() -> bool {
+        if (!outputPath.empty() && !fileOut.is_open()) {
+            fileOut.open(outputPath.c_str(), std::ios::out | std::ios::binary | std::ios::trunc);
+            if (!fileOut) {
+                emitCliError("Cannot open output file: " + wideToUtf8(outputPath));
+                return false;
+            }
+            outStream = &fileOut;
         }
-        outStream = &fileOut;
-    }
+        return true;
+    };
 
     if (cmd == "drives") {
+        if (!openOutputIfRequested()) return 1;
         ReportEngine::renderDrives(renderOpts.jsonOutput, *outStream, unlocalDisk);
         return 0;
     }
 
     if (positional.empty()) {
         if (unlocalDisk) {
-            auto wpdDevices = WpdManager::enumerateDevices();
-            auto adbDevices = AdbManager::enumerateDevices();
-            if (wpdDevices.empty() && adbDevices.empty()) {
+            // If user explicitly passed --adb or --no-adb/--mtp without a target, default directly to device 0!
+            if (mobileMode == MobileEntryMode::Adb) {
+                positional.push_back(L"adb:0");
+            } else if (mobileMode == MobileEntryMode::NoAdbMtp) {
+                positional.push_back(L"wpd:0");
+            } else {
                 if (renderOpts.jsonOutput) {
-                    emitCliError("No portable (WPD/MTP) or Android (ADB) devices detected.", outStream);
-                } else {
+                    ReportEngine::renderDrives(true, *outStream, true);
+                    return 0;
+                }
+                std::vector<WpdDeviceInfo> wpdDevices;
+                std::vector<AdbDeviceInfo> adbDevices;
+                std::thread tWpd([&]() { wpdDevices = WpdManager::enumerateDevices(false); });
+                std::thread tAdb([&]() { adbDevices = AdbManager::enumerateDevices(false); });
+                tWpd.join();
+                tAdb.join();
+                if (wpdDevices.empty() && adbDevices.empty()) {
                     std::cerr << "[ERROR] No portable (WPD/MTP) or Android (ADB) devices detected.\n"
                               << "Please connect your mobile device via USB and ensure it is set to 'File Transfer / MTP' mode or USB Debugging.\n"
                               << "Run 'allocsight drives --unlocaldisk' to check status.\n";
+                    return 1;
                 }
-                return 1;
-            }
-            if (renderOpts.jsonOutput) {
-                ReportEngine::renderDrives(true, *outStream, true);
+                std::cerr << "[INFO] Detected Mobile Devices (Dual Entry Modes):\n";
+                for (const auto& ad : adbDevices) {
+                    std::cerr << "  [ADB Mode]    \"adb:" << ad.index << "\" - " << (ad.model.empty() ? ad.serial : ad.model)
+                              << " (Serial: " << ad.serial << ", State: " << ad.state << ")\n";
+                }
+                for (const auto& wd : wpdDevices) {
+                    std::cerr << "  [No-ADB MTP]  \"mtp:" << wd.index << "\" (or \"wpd:" << wd.index << "\") - "
+                              << wideToUtf8(wd.friendlyName) << "\n";
+                }
+                std::cerr << "\nTo scan, pick an entry mode:\n";
+                if (!adbDevices.empty()) {
+                    std::cerr << "  allocsight " << cmd << " \"adb:0\" --unlocaldisk        (ADB Mode: Deep App Data + /sdcard)\n";
+                    std::cerr << "  allocsight analyze \"adb:0\" --unlocaldisk     (ADB Smart Cleanup Diagnostic)\n";
+                }
+                if (!wpdDevices.empty()) {
+                    std::cerr << "  allocsight " << cmd << " \"mtp:0\" --unlocaldisk        (No-ADB Mode: Bulk WPD/MTP Storage)\n";
+                }
+                std::cerr << "  allocsight " << cmd << " \"mobile:0\" --unlocaldisk     (Auto: ADB if online, else No-ADB MTP)\n";
                 return 0;
             }
-            std::cerr << "[INFO] Detected Mobile Devices:\n";
-            for (const auto& ad : adbDevices) {
-                std::cerr << "  [ADB] \"adb:" << ad.index << "\" - " << (ad.model.empty() ? ad.serial : ad.model)
-                          << " (Serial: " << ad.serial << ", State: " << ad.state << ")\n";
-            }
-            for (const auto& wd : wpdDevices) {
-                std::cerr << "  [MTP] \"wpd:" << wd.index << "\" - " << wideToUtf8(wd.friendlyName) << "\n";
-            }
-            std::cerr << "\nTo scan, specify target device, for example:\n";
-            if (!adbDevices.empty()) {
-                std::cerr << "  allocsight " << cmd << " \"adb:0\" --unlocaldisk    (Full Android Storage & App Data)\n";
-                std::cerr << "  allocsight analyze \"adb:0\" --unlocaldisk (Smart Android Cleanup & Redundancy Diagnostic)\n";
-            }
-            if (!wpdDevices.empty()) {
-                std::cerr << "  allocsight " << cmd << " \"wpd:0\" --unlocaldisk    (MTP Public Media Storage)\n";
-            }
-            return 0;
-        }
-        if (renderOpts.jsonOutput) {
-            emitCliError("Missing target directory or volume path.", outStream);
         } else {
-            std::cerr << "[ERROR] Missing target directory or volume path.\n";
-            printBannerHelp();
+            if (renderOpts.jsonOutput) {
+                emitCliError("Missing target directory or volume path.", outStream);
+            } else {
+                std::cerr << "[ERROR] Missing target directory or volume path.\n";
+                printBannerHelp();
+            }
+            return 1;
         }
-        return 1;
     }
 
-    bool isWpd = isWpdTarget(positional[0]);
-    bool isAdb = isAdbTarget(positional[0]);
+    // Resolve unified mobile target ("mobile:0" / "phone:0") -> ADB Mode or No-ADB MTP Mode
+    std::wstring scanTarget = positional[0];
+    bool isUnifiedMobile = isUnifiedMobileTarget(scanTarget);
+    if (isUnifiedMobile) {
+        if (!unlocalDisk) {
+            emitCliError("Mobile device target '" + wideToUtf8(scanTarget) + "' requires '--unlocaldisk' (or '--adb' / '--no-adb').", outStream);
+            return 1;
+        }
+        std::wstring rest = extractMobileRest(scanTarget);
+        if (mobileMode == MobileEntryMode::Adb) {
+            scanTarget = L"adb:" + rest;
+        } else if (mobileMode == MobileEntryMode::NoAdbMtp) {
+            scanTarget = L"mtp:" + rest;
+        } else {
+            // Auto-select: prefer online ADB device for deep & fast scan; fallback seamlessly to No-ADB WPD/MTP
+            auto adbDevs = AdbManager::enumerateDevices(/*fetchDiskStats=*/false);
+            bool hasOnlineAdb = false;
+            for (const auto& d : adbDevs) {
+                if (d.state == "device") { hasOnlineAdb = true; break; }
+            }
+            if (hasOnlineAdb) {
+                scanTarget = L"adb:" + rest;
+            } else {
+                auto wpdDevs = WpdManager::enumerateDevices(/*probeStorages=*/false);
+                if (!wpdDevs.empty()) {
+                    scanTarget = L"mtp:" + rest;
+                } else if (!adbDevs.empty()) {
+                    // Fallback to offline/unauthorized ADB to show snapshot or unlock guide
+                    scanTarget = L"adb:" + rest;
+                } else {
+                    emitCliError("No mobile devices detected via ADB or No-ADB (WPD/MTP). Connect a phone via USB.", outStream);
+                    return 1;
+                }
+            }
+        }
+    }
+
+    bool isAdb = isAdbTarget(scanTarget);
+    bool isWpd = !isAdb && isWpdTarget(scanTarget, unlocalDisk);
+
+    // Validate explicit mobile mode flags against explicit target prefix
+    if (isAdb && mobileMode == MobileEntryMode::NoAdbMtp) {
+        emitCliError("Conflicting options: '--no-adb'/'--mtp' cannot be combined with explicit 'adb:' target.", outStream);
+        return 1;
+    }
+    if (isWpd && mobileMode == MobileEntryMode::Adb) {
+        emitCliError("Conflicting options: '--adb' cannot be combined with explicit 'wpd:'/'mtp:' target.", outStream);
+        return 1;
+    }
     if ((isWpd || isAdb) && !unlocalDisk) {
-        emitCliError("Portable / Android device target '" + wideToUtf8(positional[0]) + "' requires '--unlocaldisk'.", outStream);
+        emitCliError("Portable / Android device target '" + wideToUtf8(scanTarget) + "' requires '--unlocaldisk' (or '--adb' / '--no-adb').", outStream);
         return 1;
     }
 
     if (renderOpts.jsonOutput) {
         scanCfg.quietMode = true;
     }
+    // Skip expensive per-object modified timestamp queries on MTP when the command & filter don't use dates
+    scanCfg.needModifiedTime = (cmd == "top" || cmd == "analyze" || cmd == "report" || !filterExpr.empty());
+
+    const bool elevated = isProcessElevated();
+    if (!isAdb && !isWpd && (pcMode == PcEntryMode::Admin || pcMode == PcEntryMode::Mft) && !elevated) {
+        if (allowUacElevate && !isUacChild) {
+            return runSelfElevatedWithUac(args, renderOpts.jsonOutput, scanCfg.quietMode, &std::cout);
+        }
+        if (!openOutputIfRequested()) return 1;
+        emitCliError(
+            "Administrator privileges are required for '--admin' / '--mft' NTFS MFT mode. "
+            "Approve the UAC prompt (omit '--no-elevate'), run from an elevated Administrator terminal, or use '--non-admin'.",
+            outStream,
+            /*requiresAdmin=*/true);
+        return 1;
+    }
+
+    if (!openOutputIfRequested()) return 1;
 
     auto tStart = std::chrono::steady_clock::now();
     ScanTelemetry telemetry{};
     VolumeMetrics volInfo{};
     FsNodePtr root;
+    std::string activeScanMode = "win32-nt";
+
     if (isAdb) {
-        root = AdbScanner::scan(positional[0], scanCfg, telemetry, &volInfo);
+        activeScanMode = "adb";
+        root = AdbScanner::scan(scanTarget, scanCfg, telemetry, &volInfo);
     } else if (isWpd) {
-        root = WpdScanner::scan(positional[0], scanCfg, telemetry, &volInfo);
+        activeScanMode = "wpd-mtp";
+        root = WpdScanner::scan(scanTarget, scanCfg, telemetry, &volInfo);
     } else {
-        root = ParallelScanner::scan(positional[0], scanCfg, telemetry, &volInfo);
+        // PC Dual-Entry Dispatch:
+        //   - NonAdmin (--non-admin): always Win32 NT relative-handle engine ("win32-nt")
+        //   - Mft (--mft): always NTFS Raw $MFT direct engine ("ntfs-mft")
+        //   - Admin (--admin): NTFS Raw $MFT on local NTFS volume roots/paths, fallback to elevated Win32 NT ("win32-nt-admin")
+        //   - Auto: Elevated + local NTFS volume root -> "ntfs-mft" (fallback "win32-nt-admin");
+        //           Elevated + subdir/non-NTFS -> "win32-nt-admin";
+        //           Standard user -> "win32-nt"
+        bool tryMft = false;
+        if (pcMode == PcEntryMode::Mft) {
+            tryMft = true;
+        } else if ((pcMode == PcEntryMode::Admin || pcMode == PcEntryMode::Auto) && elevated) {
+            std::wstring probeNorm = ParallelScanner::normalizePath(scanTarget);
+            VolumeMetrics probeVol(probeNorm);
+            tryMft = (probeVol.isVolumeRoot && asciiLower(probeVol.fileSystemName) == "ntfs");
+        }
+
+        if (tryMft) {
+            std::string mftFailReason;
+            root = MftScanner::scan(scanTarget, scanCfg, telemetry, &volInfo, &mftFailReason);
+            if (root) {
+                activeScanMode = "ntfs-mft";
+            } else if (pcMode == PcEntryMode::Mft) {
+                emitCliError("NTFS MFT scan failed: " + (mftFailReason.empty() ? "unknown error" : mftFailReason), outStream);
+                return 1;
+            } else {
+                // Graceful fallback to elevated Win32 NT engine if raw MFT was unavailable on this volume
+                if (!renderOpts.jsonOutput && !scanCfg.quietMode && !mftFailReason.empty()) {
+                    std::cerr << "[AllocSight] MFT direct read unavailable (" << mftFailReason
+                              << "); falling back to elevated Win32 NT scanner.\n";
+                }
+                telemetry.filesCount.store(0);
+                telemetry.dirsCount.store(0);
+                telemetry.accessErrors.store(0);
+                root = ParallelScanner::scan(scanTarget, scanCfg, telemetry, &volInfo);
+                activeScanMode = "win32-nt-admin";
+            }
+        } else {
+            root = ParallelScanner::scan(scanTarget, scanCfg, telemetry, &volInfo);
+            activeScanMode = (elevated && pcMode != PcEntryMode::NonAdmin) ? "win32-nt-admin" : "win32-nt";
+        }
     }
+
     auto tEnd = std::chrono::steady_clock::now();
     double secs = std::chrono::duration<double>(tEnd - tStart).count();
 
@@ -354,6 +760,8 @@ int wmain(int argc, wchar_t* argv[]) {
     }
 
     ScanSummary summary{};
+    summary.scanMode            = activeScanMode;
+    summary.isAdmin             = elevated;
     summary.elapsedMs           = secs * 1000.0;
     summary.filesCount          = telemetry.filesCount.load(std::memory_order_relaxed);
     summary.dirsCount           = telemetry.dirsCount.load(std::memory_order_relaxed);
@@ -367,17 +775,17 @@ int wmain(int argc, wchar_t* argv[]) {
 
     if (!renderOpts.jsonOutput && !scanCfg.quietMode) {
         if (isAdb) {
-            std::cerr << "[AllocSight scanned Android (ADB) device in " << std::fixed << std::setprecision(2) << secs << "s | "
-                      << summary.dirsCount << " categories/apps, "
+            std::cerr << "[AllocSight scanned Android (Mode=adb) in " << std::fixed << std::setprecision(2) << secs << "s | "
+                      << summary.dirsCount << " dirs/apps, "
                       << summary.filesCount << " storage items | "
                       << "Data=" << humanBytes(telemetry.logicalTotal.load()) << "]\n";
         } else if (isWpd) {
-            std::cerr << "[AllocSight scanned portable device in " << std::fixed << std::setprecision(2) << secs << "s | "
+            std::cerr << "[AllocSight scanned portable device (Mode=wpd-mtp, No-ADB) in " << std::fixed << std::setprecision(2) << secs << "s | "
                       << summary.dirsCount << " dirs, "
                       << summary.filesCount << " files | "
                       << "Data=" << humanBytes(telemetry.logicalTotal.load()) << "]\n";
         } else {
-            std::cerr << "[AllocSight scanned in " << std::fixed << std::setprecision(2) << secs << "s | "
+            std::cerr << "[AllocSight scanned (Mode=" << summary.scanMode << ") in " << std::fixed << std::setprecision(2) << secs << "s | "
                       << summary.dirsCount << " dirs, "
                       << summary.filesCount << " files";
             if (summary.hardLinksDeduped > 0) {
@@ -386,6 +794,7 @@ int wmain(int argc, wchar_t* argv[]) {
             }
             std::cerr << " | Threads=" << summary.threadsUsed << ", "
                       << "Cluster=" << volInfo.clusterBytes << "B, "
+                      << "Admin=" << (summary.isAdmin ? "ON" : "OFF") << ", "
                       << "BackupPriv=" << (summary.backupPrivilege ? "ON" : "OFF") << "]\n";
         }
     }
@@ -399,14 +808,14 @@ int wmain(int argc, wchar_t* argv[]) {
             }
         }
         if (!qf->isEmpty()) {
-            root = qf->applyToTree(root.get());
+            root = qf->applyToTree(root.get(), summary.hardLinksDeduped > 0);
         }
     }
 
     if (!root) {
         if (renderOpts.jsonOutput) {
             *outStream << "{\n"
-                       << "  \"root\": \"" << escapeJson(wideToUtf8(positional[0])) << "\",\n"
+                       << "  \"root\": \"" << escapeJson(wideToUtf8(scanTarget)) << "\",\n"
                        << "  \"matchedItems\": 0";
             ReportEngine::emitTelemetryJson(&summary, *outStream, 2);
             *outStream << "\n}\n";
@@ -424,7 +833,7 @@ int wmain(int argc, wchar_t* argv[]) {
     } else if (cmd == "analyze") {
         ReportEngine::renderAnalyze(root.get(), renderOpts, *outStream, &summary);
     } else if (cmd == "report") {
-        ReportEngine::renderMarkdownReport(root.get(), renderOpts, *outStream);
+        ReportEngine::renderMarkdownReport(root.get(), renderOpts, *outStream, &summary);
         if (!outputPath.empty() && !scanCfg.quietMode) {
             std::cerr << "[Report written to " << wideToUtf8(outputPath) << "]\n";
         }

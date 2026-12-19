@@ -41,13 +41,17 @@ enum class EntryKind : uint8_t {
 };
 
 enum class NodeDiagTag : uint8_t {
-    None            = 0,
-    AndroidAppCache = 1,
-    AndroidAppData  = 2,
-    AndroidLeftover = 3
+    None             = 0,
+    AndroidAppCache  = 1,
+    AndroidAppData   = 2,
+    AndroidLeftover  = 3,
+    AndroidOrphanApp = 4,
+    AndroidOrphanObb = 5
 };
 
 struct ScanSummary {
+    std::string scanMode         = "win32-nt";
+    bool     isAdmin             = false;
     double   elapsedMs           = 0.0;
     uint64_t filesCount          = 0;
     uint64_t dirsCount           = 0;
@@ -92,6 +96,196 @@ inline std::wstring wideLower(std::wstring_view s) {
     }
     return out;
 }
+
+inline wchar_t foldAsciiWide(wchar_t c) noexcept {
+    return (c >= L'A' && c <= L'Z') ? static_cast<wchar_t>(c - L'A' + L'a') : c;
+}
+
+// Zero-allocation ASCII case-insensitive wide string comparisons
+inline bool wideEqualsIgnoreCaseAscii(std::wstring_view a, std::wstring_view b) noexcept {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (foldAsciiWide(a[i]) != foldAsciiWide(b[i])) return false;
+    }
+    return true;
+}
+
+inline bool wideStartsWithIgnoreCaseAscii(std::wstring_view s, std::wstring_view prefix) noexcept {
+    if (s.size() < prefix.size()) return false;
+    for (size_t i = 0; i < prefix.size(); ++i) {
+        if (foldAsciiWide(s[i]) != foldAsciiWide(prefix[i])) return false;
+    }
+    return true;
+}
+
+inline bool wideEndsWithIgnoreCaseAscii(std::wstring_view s, std::wstring_view suffix) noexcept {
+    if (s.size() < suffix.size()) return false;
+    size_t off = s.size() - suffix.size();
+    for (size_t i = 0; i < suffix.size(); ++i) {
+        if (foldAsciiWide(s[off + i]) != foldAsciiWide(suffix[i])) return false;
+    }
+    return true;
+}
+
+inline bool wideContainsIgnoreCaseAscii(std::wstring_view s, std::wstring_view needle) noexcept {
+    if (needle.empty()) return true;
+    if (s.size() < needle.size()) return false;
+    size_t limit = s.size() - needle.size();
+    wchar_t first = foldAsciiWide(needle[0]);
+    for (size_t i = 0; i <= limit; ++i) {
+        if (foldAsciiWide(s[i]) == first) {
+            bool ok = true;
+            for (size_t j = 1; j < needle.size(); ++j) {
+                if (foldAsciiWide(s[i + j]) != foldAsciiWide(needle[j])) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok) return true;
+        }
+    }
+    return false;
+}
+
+// Compact open-addressing flat hash set for non-zero uint64_t keys (zero per-element heap allocs)
+class FlatUint64Set {
+public:
+    bool insert(uint64_t key) {
+        if (key == 0) return true; // 0 is sentinel; never deduplicate invalid/zero IDs
+        if (table_.empty()) {
+            rehash(1024);
+        } else if ((size_ + 1) * 10 >= table_.size() * 7) {
+            rehash(table_.size() * 2);
+        }
+        size_t mask = table_.size() - 1;
+        size_t idx = hashKey(key) & mask;
+        while (true) {
+            uint64_t cur = table_[idx];
+            if (cur == 0) {
+                table_[idx] = key;
+                ++size_;
+                return true;
+            }
+            if (cur == key) {
+                return false;
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    size_t size() const noexcept { return size_; }
+
+private:
+    static inline size_t hashKey(uint64_t x) noexcept {
+        x ^= (x >> 30);
+        x *= 0xbf58476d1ce4e5b9ULL;
+        x ^= (x >> 27);
+        x *= 0x94d049bb133111ebULL;
+        x ^= (x >> 31);
+        return static_cast<size_t>(x);
+    }
+
+    void rehash(size_t newCap) {
+        std::vector<uint64_t> next(newCap, 0);
+        size_t mask = newCap - 1;
+        for (uint64_t k : table_) {
+            if (k != 0) {
+                size_t idx = hashKey(k) & mask;
+                while (next[idx] != 0) idx = (idx + 1) & mask;
+                next[idx] = k;
+            }
+        }
+        table_.swap(next);
+    }
+
+    std::vector<uint64_t> table_;
+    size_t size_ = 0;
+};
+
+// Compact open-addressing string map with zero-allocation std::string_view lookup (C++17)
+template <typename V>
+class FlatStringMap {
+public:
+    struct Slot {
+        bool occupied = false;
+        uint64_t hash = 0;
+        std::string key;
+        V value{};
+    };
+
+    static inline uint64_t fnv1a(std::string_view sv) noexcept {
+        uint64_t h = 14695981039346656037ULL;
+        for (unsigned char c : sv) {
+            h ^= static_cast<uint64_t>(c);
+            h *= 1099511628211ULL;
+        }
+        return h;
+    }
+
+    const V* find(std::string_view key) const noexcept {
+        if (slots_.empty()) return nullptr;
+        uint64_t h = fnv1a(key);
+        size_t mask = slots_.size() - 1;
+        size_t idx = static_cast<size_t>(h) & mask;
+        while (true) {
+            const Slot& s = slots_[idx];
+            if (!s.occupied) return nullptr;
+            if (s.hash == h && s.key == key) return &s.value;
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    V& getOrInsert(std::string_view key) {
+        if (slots_.empty()) {
+            rehash(256);
+        } else if ((size_ + 1) * 10 >= slots_.size() * 7) {
+            rehash(slots_.size() * 2);
+        }
+        uint64_t h = fnv1a(key);
+        size_t mask = slots_.size() - 1;
+        size_t idx = static_cast<size_t>(h) & mask;
+        while (true) {
+            Slot& s = slots_[idx];
+            if (!s.occupied) {
+                s.occupied = true;
+                s.hash = h;
+                s.key.assign(key.data(), key.size());
+                s.value = V{};
+                ++size_;
+                return s.value;
+            }
+            if (s.hash == h && s.key == key) {
+                return s.value;
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    void clear() {
+        slots_.clear();
+        size_ = 0;
+    }
+
+    const std::vector<Slot>& slots() const noexcept { return slots_; }
+    size_t size() const noexcept { return size_; }
+
+private:
+    void rehash(size_t newCap) {
+        std::vector<Slot> next(newCap);
+        size_t mask = newCap - 1;
+        for (auto& s : slots_) {
+            if (s.occupied) {
+                size_t idx = static_cast<size_t>(s.hash) & mask;
+                while (next[idx].occupied) idx = (idx + 1) & mask;
+                next[idx] = std::move(s);
+            }
+        }
+        slots_.swap(next);
+    }
+
+    std::vector<Slot> slots_;
+    size_t size_ = 0;
+};
 
 inline std::string trimWhitespace(const std::string& s) {
     size_t b = 0, e = s.size();
@@ -552,36 +746,81 @@ struct FsNode {
     void aggregateParallel(int threadCount = 0) {
         if (!isContainer() || children.empty()) return;
         if (threadCount <= 0) threadCount = static_cast<int>(std::thread::hardware_concurrency());
-        if (threadCount > 1 && children.size() >= 2) {
-            int nThreads = (std::min)(threadCount, static_cast<int>(children.size()));
-            std::vector<std::thread> workers;
-            workers.reserve(nThreads);
-            std::atomic<size_t> nextIdx{0};
-            for (int t = 0; t < nThreads; ++t) {
-                workers.emplace_back([this, &nextIdx]() {
-                    while (true) {
-                        size_t idx = nextIdx.fetch_add(1, std::memory_order_relaxed);
-                        if (idx >= children.size()) break;
-                        children[idx]->aggregateBottomUp();
-                    }
-                });
-            }
-            for (auto& w : workers) {
-                w.join();
-            }
-            int64_t logTotal = 0;
-            int64_t allocTotal = 0;
+        if (threadCount > 1) {
+            // Collect parallel aggregation work items; if top-level has fewer containers than threads,
+            // expand one level down so skewed roots (e.g. single huge subfolder) still parallelize well.
+            std::vector<FsNode*> topDirs;
+            topDirs.reserve(children.size());
             for (auto& c : children) {
-                logTotal += c->logicalBytes;
-                if (!c->isHardLink) {
-                    allocTotal += c->allocatedBytes;
+                if (c->isContainer() && !c->children.empty()) {
+                    topDirs.push_back(c);
                 }
             }
-            logicalBytes = logTotal;
-            allocatedBytes = allocTotal;
-        } else {
-            aggregateBottomUp();
+            std::vector<FsNode*> tasks;
+            bool expandedLevel2 = false;
+            if (!topDirs.empty() && static_cast<int>(topDirs.size()) < threadCount) {
+                tasks.reserve(topDirs.size() * 8);
+                for (FsNode* d : topDirs) {
+                    for (auto& gc : d->children) {
+                        if (gc->isContainer() && !gc->children.empty()) {
+                            tasks.push_back(gc);
+                        }
+                    }
+                }
+                if (tasks.size() > topDirs.size()) {
+                    expandedLevel2 = true;
+                } else {
+                    tasks = std::move(topDirs);
+                }
+            } else {
+                tasks = std::move(topDirs);
+            }
+
+            if (tasks.size() >= 2) {
+                int nThreads = (std::min)(threadCount, static_cast<int>(tasks.size()));
+                std::vector<std::thread> workers;
+                workers.reserve(nThreads);
+                std::atomic<size_t> nextIdx{0};
+                for (int t = 0; t < nThreads; ++t) {
+                    workers.emplace_back([&tasks, &nextIdx]() {
+                        while (true) {
+                            size_t idx = nextIdx.fetch_add(1, std::memory_order_relaxed);
+                            if (idx >= tasks.size()) break;
+                            tasks[idx]->aggregateBottomUp();
+                        }
+                    });
+                }
+                for (auto& w : workers) {
+                    w.join();
+                }
+                if (expandedLevel2) {
+                    // Roll up level-1 directories from their already-aggregated children
+                    for (auto& c : children) {
+                        if (c->isContainer()) {
+                            int64_t lSum = 0, aSum = 0;
+                            for (auto& gc : c->children) {
+                                lSum += gc->logicalBytes;
+                                if (!gc->isHardLink) aSum += gc->allocatedBytes;
+                            }
+                            c->logicalBytes = lSum;
+                            c->allocatedBytes = aSum;
+                        }
+                    }
+                }
+                int64_t logTotal = 0;
+                int64_t allocTotal = 0;
+                for (auto& c : children) {
+                    logTotal += c->logicalBytes;
+                    if (!c->isHardLink) {
+                        allocTotal += c->allocatedBytes;
+                    }
+                }
+                logicalBytes = logTotal;
+                allocatedBytes = allocTotal;
+                return;
+            }
         }
+        aggregateBottomUp();
     }
 
     void countSubtree(uint64_t& outFiles, uint64_t& outDirs) const {
@@ -619,13 +858,25 @@ inline FsNodePtr makeArenaTreeRoot(std::unique_ptr<NodeArena> arena, FsNode*& ou
     return FsNodePtr(outRawRoot, FsNodeDeleter{std::move(arena)});
 }
 
-inline bool tryAcquireBackupPrivilege() {
+inline bool isProcessElevated() {
+    HANDLE hToken = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &hToken)) {
+        return false;
+    }
+    TOKEN_ELEVATION elev{};
+    DWORD retLen = 0;
+    BOOL ok = GetTokenInformation(hToken, TokenElevation, &elev, sizeof(elev), &retLen);
+    CloseHandle(hToken);
+    return ok && (elev.TokenIsElevated != 0);
+}
+
+inline bool tryEnablePrivilege(const wchar_t* privName) {
     HANDLE hToken = nullptr;
     if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &hToken)) {
         return false;
     }
     LUID luid{};
-    if (!LookupPrivilegeValueW(nullptr, L"SeBackupPrivilege", &luid)) {
+    if (!LookupPrivilegeValueW(nullptr, privName, &luid)) {
         CloseHandle(hToken);
         return false;
     }
@@ -637,6 +888,14 @@ inline bool tryAcquireBackupPrivilege() {
     DWORD err = GetLastError();
     CloseHandle(hToken);
     return ok && (err == ERROR_SUCCESS);
+}
+
+inline bool tryAcquireBackupPrivilege() {
+    return tryEnablePrivilege(L"SeBackupPrivilege");
+}
+
+inline bool tryAcquireManageVolumePrivilege() {
+    return tryEnablePrivilege(L"SeManageVolumePrivilege");
 }
 
 inline std::string humanBytes(int64_t bytes) {

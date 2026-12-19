@@ -26,9 +26,9 @@
 
 ## 项目概述
 
-**AllocSight** 是一款面向 Windows 平台的高并发、零第三方依赖的磁盘簇空间分析与自动化清理诊断命令行引擎。项目采用原生 C++17 标准直接构建于 Win32 文件管理内核接口之上，专为软件工程师、系统管理员以及自动化 AI Agent 打造，在彻底剥离图形渲染开销的同时提供亚秒级到秒级的全盘存储遥测能力。
+**AllocSight** 是一款面向 Windows PC 与 Android 手机的高并发、零第三方依赖磁盘簇空间分析与 AI 精准空间清理命令行引擎。项目采用原生 C++17 标准直接构建于 Windows NT/Win32 内核接口、NTFS 原始 `$MFT`、Windows 便携设备（WPD/MTP）与 Android ADB 之上，专为开发者、系统管理员与自主 AI Agent 打造，在彻底剥离图形界面开销的同时提供亚秒级全盘存储遥测与三层精准清理诊断能力。
 
-不同于仅统计文件逻辑字节长度（`nFileSizeLow` / `nFileSizeHigh`）的传统目录统计工具，AllocSight 直接按目标卷的真实 **NTFS 物理簇分配（Physical Cluster Allocation）** 进行空间核算，精确处理文件系统簇对齐、NTFS LZNT1/XPRESS 透明压缩、稀疏文件（Sparse Files）、云端零占用占位符以及 NTFS 备用数据流（ADS）。
+不同于仅统计文件逻辑字节长度的传统工具，AllocSight 直接按目标卷的真实 **NTFS 物理簇分配（Physical Cluster Allocation）** 进行空间核算，精确处理文件系统簇对齐、NTFS LZNT1/XPRESS 压缩、Windows CompactOS（`WofCompressedData`）、稀疏文件、云端零占用占位符、硬链接去重以及 NTFS 备用数据流（ADS）。
 
 ![AllocSight Terminal Output](assets/zh-CN/terminal-demo.png?v=1.1.3-2)
 
@@ -36,21 +36,24 @@
 
 ## 核心技术特性
 
-1. **高并发内核级目录枚举**
-   通过最小化锁竞争的多线程工作队列（`ParallelScanner`）调度 8 至 16 个工作线程。每个工作线程调用 `FindFirstFileExW`，并启用 `FindExInfoBasic`（跳过 8.3 短文件名查询）与 `FIND_FIRST_EX_LARGE_FETCH`（开启内核大页目录缓冲批量读取）。
-2. **精确的物理磁盘簇核算**
-   - 根据 `GetDiskFreeSpaceW` 获取的目标卷簇大小（Cluster Size）精确计算物理对齐字节数。
-   - 对带有 `FILE_ATTRIBUTE_COMPRESSED` 或 `FILE_ATTRIBUTE_SPARSE_FILE` 属性的文件，通过 `GetCompressedFileSizeW` 读取真实磁盘落盘字节。
-   - 自动识别未落盘的云同步占位文件（`FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS`、`FILE_ATTRIBUTE_RECALL_ON_OPEN`、`FILE_ATTRIBUTE_OFFLINE`）并将其物理簇占用记为 `0`，避免 OneDrive 等云盘虚增占用统计。
-   - 支持通过公开的 `FindFirstStreamW` / `FindNextStreamW` 接口（`--ads`）审计隐藏在文件或目录背后的 NTFS 备用数据流（`:$DATA`）。
+1. **2×2 全平台双入口架构（电脑端 & 手机端）**
+   - **PC 无管理员模式（`--non-admin`，默认）**：零 UAC 弹窗；动态调用 `ntdll.dll` 的 `NtOpenFile` 父句柄相对打开与 `NtQueryDirectoryFile`（自动回退 Win32 API），大幅降低路径解析与内核开销。
+   - **PC 管理员 / NTFS 原始 `$MFT` 模式（`--admin` / `--mft`）**：以 4 MB 顺序 DMA 直接读取 NTFS 主文件表并结合零堆分配多核解析，彻底解决 `C:\` 系统盘权限拒访问题（`accessErrors = 0`）。非管理员或 AI Agent 调用时自动通过官方 `ShellExecuteExW("runas")` 发起 Windows UAC 确认框，授权后将提权结果与 JSON 无缝中继回原终端（无头 CI 可加 `--no-elevate` 禁弹窗）。
+   - **手机 ADB 模式（`"adb:0"` / `"adb:<IP>:<PORT>"` / `--adb`）**：100% 全盘透视 `/data/data`、`/data/app`、应用可清理缓存与全深度 `/sdcard`（含 `Android/data` 与 `Android/obb`）；采用单进程零 `fork` 的 `find -printf` 引擎，并结合 `pm list packages` 交叉检测已卸载应用的残留孤儿目录，支持 USB 与无线 ADB 自动连接。
+   - **手机 无 ADB / MTP 模式（`"mtp:0"` / `"wpd:0"` / `--no-adb`）**：无需开启 USB 调试与 `adb.exe`；采用跨目录 512 对象聚合批量拉取（`IPortableDevicePropertiesBulk`）、`fast-5key` 高速属性模式以及锁屏/USB 假死容错熔断保护。
+   - **统一自动入口**：使用 `"mobile:0" --unlocaldisk`（或 `--mode <auto|non-admin|admin|mft|adb|no-adb|mtp>`）可自动优先选择在线 ADB 并在无调试时无缝回退至无 ADB MTP。
+2. **精确物理簇核算 & 零 `CreateFileW` 硬链接去重**
+   - 按目标卷簇大小精确对齐，准确计量 NTFS 压缩、稀疏文件、CompactOS `WofCompressedData` 以及云端 0 字节占位符。
+   - `--hardlinks` 直接从 `FileIdFullDirectoryInformation`（或 `$MFT` 记录）内联提取 64 位 `FileId` 并写入 64 分片开放寻址 `FlatUint64Set`，无需对每个文件额外打开句柄。
+   - `--ads` 通过 `FindFirstStreamW` 或原始 `$MFT` `$DATA` 属性审计 NTFS 备用数据流。
 3. **重解析点（Reparse Point）死循环防护**
-   基于 `<winnt.h>` 标准宏（`IsReparseTagNameSurrogate`、`IO_REPARSE_TAG_SYMLINK`、`IO_REPARSE_TAG_MOUNT_POINT`）校验重解析标签，严格阻断由符号链接与目录交接点（Junctions）引发的无限递归死循环。
-4. **双层启发式空间清理诊断引擎**
-   自动将可回收空间划分为两个明确的安全等级：
-   - **`[SAFE]`（安全直清）**：包管理器缓存（`uv`、`pip`、`conda/pkgs`、`npm/_cacache`、`pnpm-cache`）、着色器与图形缓存（`DXCache`、`ShaderCache`）、崩溃转储以及残留的临时安装目录。
-   - **`[REVIEW]`（建议审阅）**：同级目录下已存在同名解压文件夹的冗余压缩包、带有副本后缀（`- 副本` / `- Copy`）的备份目录、可随时重建的构建与依赖产物（`target`、`node_modules`、`.venv`）以及超过 180 天未修改的陈旧大文件。
-5. **支持一键跳转的 Markdown 与 JSON 报告**
-   支持一键导出结构化 Markdown 报告（`allocsight report`）与机器可读的 JSON 数据流（`-j`）。所有目录与文件路径均附带符合 RFC 8089 标准的百分号编码 `file:///` URI，支持在现代 IDE 与 Markdown 阅读器中直接点击打开对应文件夹。
+   基于 `<winnt.h>` 标准宏（`IsReparseTagNameSurrogate`、`IO_REPARSE_TAG_SYMLINK`、`IO_REPARSE_TAG_MOUNT_POINT`）严格阻断符号链接与目录交接点引发的无限递归死循环。
+4. **三层 AI 精准空间清理引擎（`[SAFE]` / `[REVIEW]` / `[PROTECTED]`）**
+   - **`[SAFE]`（零风险垃圾直清）**：包管理器与图形着色器缓存（`uv`、`pip`、`npm/_cacache`、`DXCache`、`ShaderCache`）、回收站、手机缩略图与云相册预览缓存（`.thumbnails`、`.photoShare\thumb`）、Android 应用运行缓存、已卸载游戏残留孤儿 OBB、轮转调试日志与崩溃转储。
+   - **`[REVIEW]`（建议确认）**：已解压冗余压缩包、副本目录、可重建构建产物（`node_modules`、`.venv`、`target`）、社交软件大媒体目录、`.apk`/`.exe`/`.msi` 安装包（不盲目自动删）、已卸载应用残留 `Android/data` 与陈旧大文件（嵌套目录自动零重复累加）。
+   - **`[PROTECTED]`（个人重要数据护栏）**：自动锁定 `DCIM\Camera`、`CallRecord`/`Recordings`、`Documents`、设备备份等重要个人目录，禁止进入自动清理候选并在 JSON 的 `protectedPaths` 与 Markdown 报告保护表中显式标明，确保 AI 绝不误删重要文件。
+5. **一键跳转 Markdown 与结构化 JSON 报告**
+   导出带 RFC 8089 百分号编码 `file:///` URI 的 Markdown 报告（`allocsight report`）与完整遥测 JSON（`-j`）。
 
 ---
 
@@ -62,13 +65,14 @@
 
 | 模块文件 | 核心职责说明 |
 | :--- | :--- |
-| [`src/alloc_types.hpp`](../../src/alloc_types.hpp) | 定义 `NodeArena` 内存池（`64 KB`–`1 MB`）、可平凡析构的 `FsNode`（`104 B`）与 `FsNodePtr`、`VolumeMetrics` 簇对齐几何计算、`ScanSummary`、安全数值解析以及 RFC 8089 URI 编码（`file:///`、`wpd:///`、`adb:///`）。 |
-| [`src/alloc_scanner.hpp`](../../src/alloc_scanner.hpp) | 实现 `ParallelScanner` 自适应多线程工作队列、Win32 `FindFirstFileExW` 大页枚举、64 分片硬链接去重、重解析点死循环拦截及 `NtfsStreamInspector`（`FindFirstStreamW`）。 |
-| [`src/alloc_wpd.hpp`](../../src/alloc_wpd.hpp) | 实现 `WpdManager` 与 `WpdScanner` 零依赖 MTP/WPD 便携设备 COM 遍历引擎（`--unlocaldisk`），配合 RAII `ComScope` 生命周期管理。 |
-| [`src/alloc_adb.hpp`](../../src/alloc_adb.hpp) | 实现 `AdbManager` 与 `AdbScanner` Android ADB 存储透视（`dumpsys diskstats` + `stat` 残留探测），支持句柄隔离的 `CreateProcessW` 与按序列号隔离的离线快照。 |
-| [`src/alloc_filter.hpp`](../../src/alloc_filter.hpp) | 实现 `QueryFilter` 非递归双指针通配符匹配器（`wildcardMatch`）、`MetricPredicate` 与 `AttributePredicate` 规则求值、保留硬链接标记的子树裁剪及安全边界解析。 |
-| [`src/alloc_views.hpp`](../../src/alloc_views.hpp) | 实现 `ReportEngine` 六大视图渲染器（`drives`、`tree`、`top`、`categories`、`analyze`、`report`）、JSON `"telemetry"` 遥测输出及空间清理诊断规则。 |
-| [`src/allocsight.cpp`](../../src/allocsight.cpp) | 宽字符命令行入口（`wmain`）、单遍参数解析器、结构化 JSON 错误输出及执行遥测摘要。 |
+| [`src/alloc_types.hpp`](../../src/alloc_types.hpp) | `NodeArena` 内存池（`64 KB`–`1 MB`）、可平凡析构 `FsNode`（`104 B`）、两级倾斜感知 `aggregateParallel()`、`FlatUint64Set`/`FlatStringMap`、`VolumeMetrics`、提权检测与 `SeBackupPrivilege`/`SeManageVolumePrivilege` 权限获取、RFC 8089 URI 编码。 |
+| [`src/alloc_scanner.hpp`](../../src/alloc_scanner.hpp) | `ParallelScanner` 原生 NT 相对句柄目录遍历（`NtOpenFile` + `NtQueryDirectoryFile`，自动回退 `FindFirstFileExW`）、零 `CreateFileW` 64 分片硬链接去重、重解析点死循环拦截及 `NtfsStreamInspector`。 |
+| [`src/alloc_mft.hpp`](../../src/alloc_mft.hpp) | `MftScanner` 管理员模式原始 NTFS `$MFT` 4 MB 顺序 DMA + 零堆分配并行解析器（USA 扇区校验、扩展记录合并、DOS 8.3 去重、硬链接、ADS 与 CompactOS `WofCompressedData`）。 |
+| [`src/alloc_wpd.hpp`](../../src/alloc_wpd.hpp) | `WpdManager` 与 `WpdScanner` 零依赖无 ADB MTP/WPD 引擎（`mtp:` / `wpd:`），支持跨目录 512 对象聚合批量属性拉取、`fast-5key` 高速模式、只读会话与 USB 假死容错熔断。 |
+| [`src/alloc_adb.hpp`](../../src/alloc_adb.hpp) | `AdbManager` 与 `AdbScanner` Android ADB 全盘扫描引擎（`adb:0`、`adb:<IP>:<PORT>`），整合 `df -k`、`dumpsys diskstats`、`pm list packages` 孤儿残留比对与单进程零 `fork` `find -printf` 真实 `/sdcard` 建树。 |
+| [`src/alloc_filter.hpp`](../../src/alloc_filter.hpp) | `QueryFilter` 非递归双指针通配符匹配、`FlatStringMap` 扩展名映射、大小下界子树剪枝、数值优先求值与硬链接保真过滤。 |
+| [`src/alloc_views.hpp`](../../src/alloc_views.hpp) | `ReportEngine` 六大视图渲染器、在线 Top-K 最小堆剪枝、O(1) 分类桶、三层 `[SAFE]`/`[REVIEW]`/`[PROTECTED]` 诊断引擎与 JSON 遥测。 |
+| [`src/allocsight.cpp`](../../src/allocsight.cpp) | 宽字符命令行入口（`wmain`）、2×2 双入口路由、Windows 原生 UAC `ShellExecuteExW("runas")` 自动提权与输出/JSON 中继、结构化错误报告。 |
 
 ---
 
@@ -76,25 +80,27 @@
 
 当主流 AI Agent（如 Claude Code、Cursor、Codex、Antigravity 等）在 Windows 平台上执行磁盘空间诊断与清理任务时，通常只能临时调用系统 Shell 管道（`PowerShell Get-ChildItem`）、现场编写脚本（`Python os.walk` / `Node.js fs`），或调用通用的 CLI 工具。
 
-为了提供 100% 真实、严禁作弊、完全可复现的对比数据，我们在配置 4 KB 簇大小的 NTFS 固态硬盘上生成了包含 **100,000 个文件、1,101 个目录**（`1,100` 个嵌套子目录 + 根目录）的确定性基准测试语料库（每个文件 512 字节：**逻辑数据 48.8 MB，真实物理簇占用 390.6 MB**）。在 **Windows 11 x64 NVMe SSD（Intel Core i5-12500H，12 核 16 线程）** 完全相同的热缓存环境下，对本机已安装的全部扫描方案进行了基准实测（快工具取 5 次运行中位数，多秒级脚本取 2～3 次运行中位数；可通过 [`benchmarks/run_benchmark.ps1`](../../benchmarks/run_benchmark.ps1) 复现）：
+为了提供 100% 真实、严禁作弊、完全可复现的对比数据，我们在配置 4 KB 簇大小的 NTFS 固态硬盘上生成了包含 **100,000 个文件、1,101 个目录**（`1,100` 个嵌套子目录 + 根目录）的确定性基准测试语料库（每个文件 512 字节：**逻辑数据 48.8 MB，真实物理簇占用 390.6 MB**）。在 **Windows 11 x64 NVMe SSD（12 核 16 线程）** 完全相同的热缓存环境下，对本机已安装的全部扫描方案进行了基准实测（快工具取 5 次运行中位数，多秒级脚本取 2～3 次运行中位数；可通过 [`benchmarks/run_benchmark.ps1`](../../benchmarks/run_benchmark.ps1) 复现）：
 
-![AllocSight Benchmark Comparison](assets/zh-CN/benchmark.png?v=1.1.3-2)
+![AllocSight Benchmark Comparison](assets/zh-CN/benchmark.png?v=1.2.0)
 
 | 扫盘方案 / 工具类型 | 扫描实测耗时 | 文件吞吐率 | 相对耗时倍率 | 物理簇核算 (390.6 MB) | 结构化 JSON 输出 | 死循环与云占位安全 |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **AllocSight v1.1.3 (`-t 16`)** | **78.1 ms** | **1,280,410 个/秒** | **1.00x (基准)** | **100% 精确 (物理+逻辑双核算)** | **内置 (`file:///` + `telemetry`)** | **内核代号校验 + 云占位 0 字节保护** |
-| **AllocSight v1.1.3 (`-t 4`)** | **112.3 ms** | 890,472 个/秒 | 慢 1.44 倍 | **100% 精确 (物理+逻辑双核算)** | **内置 (`file:///` + `telemetry`)** | **内核代号校验 + 云占位 0 字节保护** |
-| **AllocSight v1.1.3 (`-t 2`)** | **137.0 ms** | 729,927 个/秒 | 慢 1.75 倍 | **100% 精确 (物理+逻辑双核算)** | **内置 (`file:///` + `telemetry`)** | **内核代号校验 + 云占位 0 字节保护** |
-| **Robocopy (`/L /S /BYTES /MT:16`)** | **188.8 ms** | 529,661 个/秒 | 慢 2.42 倍 | 仅逻辑大小 (48.8 MB) | 无 (仅扁平文本汇总) | 内置基础遍历 |
-| **PowerShell 7.6 (`.NET EnumerateFiles`)** | **199.4 ms** | 501,505 个/秒 | 慢 2.55 倍 | 仅逻辑大小 (48.8 MB) | 无 (需编写脚本) | 遇只读/权限拒绝目录直接崩溃 |
-| **AllocSight v1.1.3 (`-t 1`)** | **216.0 ms** | 462,963 个/秒 | 慢 2.77 倍 | **100% 精确 (物理+逻辑双核算)** | **内置 (`file:///` + `telemetry`)** | **内核代号校验 + 云占位 0 字节保护** |
-| **Python 3.13.3 (`os.scandir` + 缓存 stat)** | **330.9 ms** | 302,206 个/秒 | 慢 4.24 倍 | 仅逻辑大小 (48.8 MB) | 需编写脚本 | 单线程受 GIL 限制 |
-| **CMD (`cmd.exe /c dir /s /a /-c`)** | **981.0 ms** | 101,937 个/秒 | 慢 12.56 倍 | 仅逻辑大小 (48.8 MB) | 无 (倾倒数千行文本撑爆上下文) | 无法处理深层循环符号链接 |
-| **PowerShell 7.6 (`Get-ChildItem -Recurse`)** | **1,557.5 ms** | 64,205 个/秒 | 慢 19.94 倍 | 仅逻辑大小 (48.8 MB) | 无 (`FileInfo` 对象开销极大) | 默认深入交接点引发死循环 |
-| **Python 3.13.3 (`os.walk` + `os.path.getsize`)** | **12,199.2 ms** | 8,197 个/秒 | 慢 156.20 倍 | 仅逻辑大小 (48.8 MB) | 需编写脚本 | 触发 10 万次冗余 `GetFileAttributesExW` 调用 |
-| **Node.js v24.19 (`fs.readdirSync` + stat)** | **12,291.1 ms** | 8,136 个/秒 | 慢 157.38 倍 | 仅逻辑大小 (48.8 MB) | 需编写脚本 | `Dirent` 无大小，触发 10 万次 stat 系统调用 |
+| **AllocSight v1.2.0 (`-t 16`)** | **62.9 ms** *(核心扫描 45.2 ms)* | **1,589,825 个/秒** | **1.00x (基准)** | **100% 精确 (物理+逻辑双核算)** | **内置 (`file:///` + `telemetry`)** | **内核代号校验 + 云占位 0 字节保护** |
+| **AllocSight v1.2.0 (`-t 4`)** | **82.6 ms** | **1,210,654 个/秒** | 慢 1.31 倍 | **100% 精确 (物理+逻辑双核算)** | **内置 (`file:///` + `telemetry`)** | **内核代号校验 + 云占位 0 字节保护** |
+| **AllocSight v1.2.0 (`-t 2`)** | **130.5 ms** | 766,284 个/秒 | 慢 2.07 倍 | **100% 精确 (物理+逻辑双核算)** | **内置 (`file:///` + `telemetry`)** | **内核代号校验 + 云占位 0 字节保护** |
+| **Robocopy (`/L /S /BYTES /MT:16`)** | **188.8 ms** | 529,661 个/秒 | 慢 3.00 倍 | 仅逻辑大小 (48.8 MB) | 无 (仅扁平文本汇总) | 内置基础遍历 |
+| **PowerShell 7.6 (`.NET EnumerateFiles`)** | **199.4 ms** | 501,505 个/秒 | 慢 3.17 倍 | 仅逻辑大小 (48.8 MB) | 无 (需编写脚本) | 遇只读/权限拒绝目录直接崩溃 |
+| **AllocSight v1.2.0 (`-t 1`)** | **201.6 ms** | 496,032 个/秒 | 慢 3.21 倍 | **100% 精确 (物理+逻辑双核算)** | **内置 (`file:///` + `telemetry`)** | **内核代号校验 + 云占位 0 字节保护** |
+| **Python 3.13.3 (`os.scandir` + 缓存 stat)** | **330.9 ms** | 302,206 个/秒 | 慢 5.26 倍 | 仅逻辑大小 (48.8 MB) | 需编写脚本 | 单线程受 GIL 限制 |
+| **CMD (`cmd.exe /c dir /s /a /-c`)** | **981.0 ms** | 101,937 个/秒 | 慢 15.60 倍 | 仅逻辑大小 (48.8 MB) | 无 (倾倒数千行文本撑爆上下文) | 无法处理深层循环符号链接 |
+| **PowerShell 7.6 (`Get-ChildItem -Recurse`)** | **1,557.5 ms** | 64,205 个/秒 | 慢 24.76 倍 | 仅逻辑大小 (48.8 MB) | 无 (`FileInfo` 对象开销极大) | 默认深入交接点引发死循环 |
+| **Python 3.13.3 (`os.walk` + `os.path.getsize`)** | **12,199.2 ms** | 8,197 个/秒 | 慢 193.95 倍 | 仅逻辑大小 (48.8 MB) | 需编写脚本 | 触发 10 万次冗余 `GetFileAttributesExW` 调用 |
+| **Node.js v24.19 (`fs.readdirSync` + stat)** | **12,291.1 ms** | 8,136 个/秒 | 慢 195.41 倍 | 仅逻辑大小 (48.8 MB) | 需编写脚本 | `Dirent` 无大小，触发 10 万次 stat 系统调用 |
 
-> **真实大分区全盘实测校验（同宿主机、非管理员 `BackupPriv=OFF`）**：扫描一个 465.7 GB NTFS 分区（含 **2,754,399 个文件、333,612 个目录**，已分配空间 **367.7 GB**），16 线程冷缓存首次扫描耗时 **26.32 秒**，热缓存复扫耗时 **15.60 秒**。
+> **百万级大卷与移动端压测验证（脱敏实测）**：
+> - **百万级 NTFS 本地大卷（约 275 万文件、33.3 万目录，热缓存）**：v1.2.0 无管理员 `win32-nt` 将 `tree` 耗时从 **14.02 s 降至 7.54 s（提速 1.86×）**，`top`/`categories`/`analyze` 提速 **1.98×–2.09×**，`--hardlinks` 仅 **7.27 s**（0 次额外 `CreateFileW`）；管理员 `$MFT` 模式（`--admin`）仅 **4.96 s（提速 2.83×，`accessErrors = 0`）**。
+> - **Android 移动端（约 5.6 万 `/sdcard` 文件 + 全量 `/data` 分区）**：无线 ADB 模式 **24.05 s** 实现 100% 空间无死角透视（含 `Android/data`、`/data/data`、`/data/app` 与应用缓存，`accessErrors = 0`）；无 ADB MTP 模式通过批量接口提速 **5.4×**，`fast-5key` 单对象属性查询再快 **2.3×**。
 
 ### 多核扩展性与老旧设备算力模拟（1 ~ 16 工作线程实测）
 
@@ -102,10 +108,10 @@
 
 | 硬件配置画像 / 线程参数 | 工作线程数 | 10万文件实测耗时 | 文件吞吐率 | 相对单线程加速 | 对比主流扫描方式优势 |
 | :--- | :---: | :---: | :---: | :---: | :--- |
-| **AllocSight (`-t 1`)** | **1 线程** (单核虚拟机 / 老旧单核 PC) | **216.0 ms** | 462,963 个/秒 | 1.00x | **单线程下依然快于 Python `os.scandir`（1.5x）、`Get-ChildItem`（7.2x）和 Node.js/`os.walk`（56x）** |
-| **AllocSight (`-t 2`)** | **2 线程** (双核轻薄本 / 低功耗设备) | **137.0 ms** | 729,927 个/秒 | 1.58x | **反超 16 线程 Robocopy（1.4x），比 Python `os.scandir` 快 2.4x** |
-| **AllocSight (`-t 4`)** | **4 线程** (四核电脑 / 4 Agent 配额) | **112.3 ms** | 890,472 个/秒 | 1.92x | **比 Robocopy `/MT:16` 快 1.7x，同时留出 12 个逻辑核余量** |
-| **AllocSight v1.1.3 (`-t 16`)** | **16 线程** (现代多核处理器) | **78.1 ms** | **1,280,410 个/秒** | **2.77x** | **顶层自适应任务分发 + 64KB–1MB `NodeArena` + `104 B` 平凡析构 `FsNode`** |
+| **AllocSight (`-t 1`)** | **1 线程** (单核虚拟机 / 老旧单核 PC) | **201.6 ms** | 496,032 个/秒 | 1.00x | **单线程下依然快于 Python `os.scandir`（1.6x）、`Get-ChildItem`（7.7x）和 Node.js/`os.walk`（60x）** |
+| **AllocSight (`-t 2`)** | **2 线程** (双核轻薄本 / 低功耗设备) | **130.5 ms** | 766,284 个/秒 | 1.54x | **反超 16 线程 Robocopy（1.4x），比 Python `os.scandir` 快 2.5x** |
+| **AllocSight (`-t 4`)** | **4 线程** (四核电脑 / 4 Agent 配额) | **82.6 ms** | **1,210,654 个/秒** | **2.44x** | **比 Robocopy `/MT:16` 快 2.3x，同时留出 12 个逻辑核余量** |
+| **AllocSight v1.2.0 (`-t 16`)** | **16 线程** (现代多核处理器) | **62.9 ms** | **1,589,825 个/秒** | **3.21x** | **NT `NtOpenFile` 相对句柄 + `NtQueryDirectoryFile` + 64KB–1MB `NodeArena` + `104 B` `FsNode`** |
 
 ### 多 Agent 与多盘高并发扫描拓扑优化指南
 
@@ -126,8 +132,8 @@
 
 ### 性能差异与工程实现机制分析
 
-1. **百毫秒内构建完整目录树与簇统计（10 万文件仅 78.1 ms）**：
-   不同于 `robocopy /L` 等纯标量累加工具，AllocSight 在 **78.1 ms**（约 128 万文件/秒）内同时完成了完整的 `FsNode` 层次树构建、4 KB 物理簇对齐、重解析点安全校验以及 JSON 序列化——实测仍比 16 线程 Robocopy 快 **2.4 倍**，比 `.NET EnumerateFiles` 快 **2.5 倍**。v1.1.3 修复了宽树顶层线程饥饿问题，`NodeArena` 支持 `64 KB` 起步按需倍增，`FsNode` 节点瘦身至 `104 B` 且无需析构遍历。
+1. **65 毫秒内构建完整目录树与簇统计（10 万文件仅 62.9 ms）**：
+   不同于 `robocopy /L` 等纯标量累加工具，AllocSight 在 **62.9 ms**（约 159 万文件/秒；核心扫描 45.2 ms / 221 万文件/秒）内同时完成了完整的 `FsNode` 层次树构建、4 KB 物理簇对齐、重解析点安全校验以及 JSON 序列化——实测比 16 线程 Robocopy 快 **3.00 倍**，比 `.NET EnumerateFiles` 快 **3.17 倍**。v1.2.0 引入了 `NtOpenFile` 相对目录句柄与 `NtQueryDirectoryFile`，管理员模式更可直接通过 4 MB 顺序 DMA 解析原始 NTFS `$MFT`。
 2. **物理簇对齐 vs. 逻辑大小**：
    在 NTFS 文件系统中，小文件占用整块物理簇（默认 4 KB）。本基准测试包含 10 万个 512 字节文件：
    - 仅统计逻辑大小时显示为 48.8 MB，无法反映磁盘真实空间消耗。
@@ -175,45 +181,60 @@ allocsight <command> [path] [options]
 | `--ads` | *(无)* | `false` | 使用 `FindFirstStreamW` 扫描 NTFS 备用数据流。 |
 | `--hardlinks` | *(无)* | `false` | 去重 NTFS 硬链接（防止 WinSxS / 系统目录重复累加物理大小）。 |
 | `--logical` | *(无)* | `false` | 按逻辑字节大小而非物理簇分配大小进行排序和展示。 |
-| `--unlocaldisk` | *(无)* | `false` | 启用非本地 / 便携式设备扫描（支持 `wpd:` MTP/WPD 与 `adb:` Android ADB）。 |
-| `-j`, `--json` | *(无)* | `false` | 输出结构化 JSON（包含 `telemetry` 遥测字段与 JSON 错误对象），供程序或 AI Agent 解析调用。 |
+| `--non-admin` | *(无)* | `auto` | 强制使用无管理员 `win32-nt` 引擎（零 UAC 弹窗）。 |
+| `--admin`, `--mft` | *(无)* | `auto` | 强制使用管理员原始 NTFS `$MFT` DMA 引擎；非管理员时自动弹出官方 Windows UAC 确认框。 |
+| `--no-elevate` | *(无)* | `false` | 禁止弹窗并在无权限时直接返回 JSON `requiresAdmin: true`（适合无头 CI）。 |
+| `--adb` | *(无)* | `auto` | 强制启用 Android ADB 深度存储模式（自动开启 `--unlocaldisk`）。 |
+| `--no-adb`, `--mtp` | *(无)* | `auto` | 强制启用无 ADB 批量 WPD/MTP 模式（无需 USB 调试，自动开启 `--unlocaldisk`）。 |
+| `--mode` | `<name>` | `auto` | 统一模式开关：`auto`、`non-admin`、`admin`、`mft`、`adb`、`no-adb`、`mtp`。 |
+| `--unlocaldisk` | *(无)* | `false` | 启用非本地/手机设备扫描（支持 `mobile:0`、`adb:0`、`adb:<IP>:<PORT>`、`mtp:0`、`wpd:0`）。 |
+| `-j`, `--json` | *(无)* | `false` | 输出结构化 JSON（包含 `telemetry`、`protectedPaths` 与 JSON 错误对象），供程序或 AI Agent 调用。 |
 | `-q`, `--quiet` | *(无)* | `false` | 静默模式，不在 `stderr` 输出扫描耗时与遥测摘要。 |
 
 ### 常用命令示例
 
 ```powershell
-# 1. 查看所有逻辑磁盘分区概览
+# 1. 查看本地磁盘概览（加 --unlocaldisk 同时探测已连接手机）
 allocsight drives
-
-# 2. 扫描 D:\ 前 3 层目录树，仅显示占用 >= 100 MB 的目录或文件
-allocsight tree D:\ -d 3 -m 100mb -n 20
-
-# 3. 找出 D:\ 盘中体积最大的前 30 个单文件
-allocsight top D:\ --files -n 30
-
-# 4. 诊断 C:\ 盘可回收空间并导出可点击跳转的 Markdown 报告
-allocsight report C:\ -n 40 -o cleanup_report.md -q
-
-# 5. 筛选 D:\ 盘中大于 500 MB 且超过 30 天未修改的 AI 模型权重文件
-allocsight top D:\ --files -f "category:AI Models; allocated>500mb; modified>30days"
-
-# 6. 查看所有本地磁盘以及当前已连接的便携设备（手机 / MTP 内部存储）
 allocsight drives --unlocaldisk
 
-# 7. 扫描连接的手机（如相册照片目录）
-allocsight tree "wpd:0\DCIM" -d 2 -n 20 --unlocaldisk -q
+# 2. 无管理员扫描 D:\（零 UAC）
+allocsight tree D:\ --non-admin -d 3 -m 100mb -n 20
 
-# 8. 对手机内部存储运行智能清理诊断（排查冗余安装包 APK、大视频、重复下载）
-allocsight analyze "wpd:0" -n 30 --unlocaldisk -q
+# 3. 管理员 / NTFS 原始 $MFT 深度审计 C:\（自动发起 UAC 确认）
+allocsight analyze C:\ --admin -n 40 -j
+allocsight tree C:\ --admin --hardlinks -d 2
+
+# 4. 筛选 D:\ 中大于 500 MB 且超过 30 天未修改的 AI 模型权重
+allocsight top D:\ --files -f "category:AI Models; allocated>500mb; modified>30days" -n 30
+
+# 5. 导出含 [SAFE] / [REVIEW] / [PROTECTED] 三层表格的可点击 Markdown 报告
+allocsight report C:\ --admin -n 40 -o cleanup_report.md -q
+
+# 6. 统一手机扫描入口（自动优先 ADB，无调试则无缝切入无 ADB MTP）
+allocsight analyze "mobile:0" --unlocaldisk -n 30
+
+# 7. 显式 ADB 模式（支持 USB 与无线 IP:PORT 自动连接；100% 透视 /data + /sdcard + 卸载残留）
+allocsight tree "adb:0" --unlocaldisk -d 2
+allocsight analyze "adb:192.168.x.x:5555" --unlocaldisk -n 30 -j
+allocsight tree "adb:0/DCIM" --unlocaldisk -d 2
+
+# 8. 显式无 ADB 模式（MTP/WPD — 无需开启 USB 调试）
+allocsight analyze "mtp:0" --unlocaldisk -n 30
+allocsight tree "mtp:0\Download" --unlocaldisk -d 2
 ```
 
-### 智能手机与便携式存储扫描（MTP / WPD）
+### 智能手机与便携式存储扫描（双入口：ADB 模式 & 无 ADB MTP 模式）
 
-通过 USB 连接的智能手机在 Windows 中基于媒体传输协议（MTP）运作于 **Windows 便携设备命名空间（WPD）**，并没有本地盘符。AllocSight 实现了原生的零依赖 WPD COM 遍历引擎：
+AllocSight 为手机端提供**互补双引擎**（通过 `--unlocaldisk` 或 `--adb` / `--no-adb` 显式启用）：
 
-- **显式安全隔离（`--unlocaldisk`）**：由于 MTP 走的是 USB 串行数据包传输且无物理簇分配，对非本地/便携设备的扫描强制要求显式添加 `--unlocaldisk` 标志，防止与本地 NVMe 极速物理扫描预期混淆。
-- **多设备智能防呆**：如果用户同时连接了多台手机，AllocSight **绝不会**盲目全盘扫描所有设备，而是会枚举已连接设备列表，并引导用户指定特定设备编号（如 `wpd:0`、`wpd:1`）或型号名称（如 `wpd:Xiaomi`）。
-- **精准子目录直达**：为避免整机扫描过长耗电，支持直接指定手机内部子目录（如 `"wpd:0\DCIM"` 或 `"wpd:0\Download"`），秒级完成大目录占用摸底。
+- **ADB 模式（`"adb:0"`、`"adb:<IP>:<PORT>"`、`--adb`）— 100% 全盘无死角透视**：
+  - 单次复合调用整合 `df -k`、`dumpsys diskstats`、`pm list packages` 与单进程零 `fork` 的 `find -printf`，完整穿透 `/storage/emulated/0`（含 `Android/data` 与 `Android/obb`）。
+  - 彻底透视 `/data/data`、`/data/app`、应用可清理缓存（细化至 `≥ 2 MB`）及**已卸载应用残留的孤儿目录**；支持 USB 与无线 TCP ADB 自动连接。
+- **无 ADB / MTP 模式（`"mtp:0"` / `"wpd:0"`、`--no-adb`）— 零调试即插即扫**：
+  - 无需开启开发者选项与 USB 调试，基于 `IPortableDevicePropertiesBulk` 跨目录 512 对象聚合拉取、`fast-5key` 高速属性模式与 USB 假死容错熔断（`0x802A0006`）。
+  - 自动在结果与 JSON 中显式报告 MTP 不可见的系统私有 `/data` 空间（`visibilityNote`），避免 AI 误判。
+- **统一入口（`"mobile:0"`）与子目录直达**：`"mobile:0" --unlocaldisk` 自动优先选择在线 ADB 并在未开调试时无缝回退至无 ADB MTP；两种模式均支持子目录直达（如 `"adb:0/DCIM"`、`"mtp:0\Download"`）。
 
 ---
 
@@ -239,9 +260,14 @@ allocsight analyze "wpd:0" -n 30 --unlocaldisk -q
 | 规则标识 | 安全等级 | 判定逻辑说明 |
 | :--- | :---: | :--- |
 | `recycle_bin` | `SAFE` | 非空的系统回收站目录（`$Recycle.Bin` 或 `RECYCLER`）。 |
-| `safe_temp_cache` | `SAFE` | 明确的缓存与临时目录（`temp`, `tmp`, `cache`, `dxcache`, `_cacache`, `pnpm-cache`, `squirreltemp`, `crashpad`, `shadercache`, `gpucache`）且占用 $\ge 10\text{ MB}$。 |
+| `mobile_trash_thumbnails` | `SAFE` | 手机回收站与可重建相册缩略图/预览缓存（`.RecycleBinHW`、`.Trash`、`.thumbnails`、`.photoShare\thumb` $\ge 1\text{ MB}$）。 |
+| `android_orphan_obb` | `SAFE` | 已卸载游戏残留的孤儿 `Android/obb/<包名>` 扩展包目录（经 ADB `pm list packages` 交叉校验）。 |
+| `safe_temp_cache` | `SAFE` | 明确缓存与日志目录（`temp`, `cache`, `dxcache`, `_cacache`, `crashpad`, `shadercache`, `xlog`, `flog`, `msflogs`, `ad_cache`）$\ge 10\text{ MB}$（PC）/ $\ge 2\text{ MB}$（手机）。 |
 | `orphan_staging` | `SAFE` | 安装中断残留的运行时暂存目录或自动化浏览器临时配置目录，且占用 $\ge 20\text{ MB}$。 |
-| `logs_and_temp_files` | `SAFE` | 单个体积 $\ge 10\text{ MB}$ 的 `.log`、`.dmp`、`.tmp`、`.bak`、`.old`、`.crdownload`、`.ushaderprecache` 文件。 |
+| `logs_and_temp_files` | `SAFE` | `.log`、`.log.*` 轮转日志、`.xlog`、`.xcrash`、`.dmp`、`.tmp`、`.bak`、`.old`、`.crdownload`、`.part` 文件 $\ge 10\text{ MB}$（PC）/ $\ge 1\text{ MB}$（手机）。 |
+| `android_orphan_app_data` | `REVIEW` | 已卸载应用残留的 `Android/data/<包名>` 或 `Android/media/<包名>` 目录（提醒确认无导出个人文件后清理）。 |
+| `mobile_app_media_cache` | `REVIEW` | 社交/即时通讯软件大媒体目录（`WeiXin`、`MicroMsg`、`QQ`、`Telegram`、`Screenshots` $\ge 50\text{ MB}$）。 |
+| `mobile_installers` | `REVIEW` | 手机端残留安装包（`.apk`、`.xapk`、`.apks`、`.exe`、`.msi` $\ge 10\text{ MB}$）——不盲目自动删除。 |
 | `already_extracted_archive` | `REVIEW` | 体积 $\ge 50\text{ MB}$ 的压缩包（`.zip`, `.7z`, `.rar`, `.tar.gz`, `.tgz`），且同一父目录下已存在同名解压文件夹。 |
 | `duplicate_copy_folder` | `REVIEW` | 目录名包含副本标记（`- 副本`, `- Copy`, `old_backup`）且占用 $\ge 50\text{ MB}$。 |
 | `dev_artifacts` | `REVIEW` | 可通过包管理器或编译器随时重建的依赖与构建产物目录（`node_modules`, `.venv`, `venv`, `__pycache__`, `target`）且占用 $\ge 50\text{ MB}$。 |
@@ -250,7 +276,8 @@ allocsight analyze "wpd:0" -n 30 --unlocaldisk -q
 | `package_manager_caches` | `REVIEW` | 构建工具、包管理器与 AI 模型缓存（`.gradle`, `.m2`, `go-build`, `huggingface` $\ge 50\text{ MB}$）。 |
 | `ide_system_caches` | `REVIEW` | IDE 工作区索引与符号缓存（`.vs`, `.idea`, `workspaceStorage` $\ge 50\text{ MB}$）。 |
 | `bloated_git_pack` | `REVIEW` | 膨胀的 Git 对象包存储（`.git/objects/pack` $\ge 200\text{ MB}$）；可运行 `git gc --prune=now` 回收空间。 |
-| `stale_large_files` | `REVIEW` | 体积 $\ge 250\text{ MB}$ 且最后修改时间距今超过 180 天的陈旧文件。 |
+| `stale_large_files` | `REVIEW` | 体积 $\ge 250\text{ MB}$（PC）/ $\ge 50\text{ MB}$（手机，保护区外）且超过 180 天未修改的陈旧文件。 |
+| `protected_personal_data` | `PROTECTED` | 个人重要数据护栏（`DCIM\Camera`、`CallRecord`/`Recordings`、`Documents`、设备备份）——排除在自动清理之外并在 `protectedPaths` 显式列出。 |
 
 ---
 
@@ -266,6 +293,8 @@ allocsight analyze "wpd:0" -n 30 --unlocaldisk -q
   "safeReclaimableFormatted": "32.0 GB",
   "reviewReclaimableBytes": 103079215104,
   "reviewReclaimableFormatted": "96.0 GB",
+  "protectedPersonalBytes": 0,
+  "protectedPersonalFormatted": "0 B",
   "candidates": [
     {
       "tier": "SAFE",
@@ -279,9 +308,12 @@ allocsight analyze "wpd:0" -n 30 --unlocaldisk -q
       "fileUri": "file:///D:/Cache/pip/http-v2"
     }
   ],
+  "protectedPaths": [],
   "telemetry": {
-    "version": "1.1.3",
-    "elapsedMs": 78.10,
+    "version": "1.2.0",
+    "scanMode": "win32-nt",
+    "isAdmin": false,
+    "elapsedMs": 62.90,
     "filesCount": 100000,
     "dirsCount": 1101,
     "altStreamsCount": 0,
@@ -301,7 +333,7 @@ allocsight analyze "wpd:0" -n 30 --unlocaldisk -q
 
 ## 源码编译指南
 
-AllocSight 仅需支持 C++17 的 Windows x64 编译器（`MinGW-w64 GCC/Clang` 或 `MSVC`），仅链接 Windows 标准系统库（`kernel32`、`advapi32`、`ole32`、`oleaut32`、`uuid`）。
+AllocSight 仅需支持 C++17 的 Windows x64 编译器（`MinGW-w64 GCC/Clang` 或 `MSVC`），仅链接 Windows 标准系统库（`kernel32`、`advapi32`、`shell32`、`ole32`、`oleaut32`、`portabledeviceguids`、`uuid`）。
 
 ### 方式一：PowerShell 构建脚本（MinGW-w64）
 
@@ -312,7 +344,7 @@ AllocSight 仅需支持 C++17 的 Windows x64 编译器（`MinGW-w64 GCC/Clang` 
 或直接单行编译：
 
 ```powershell
-g++ -O3 -s -std=c++17 -municode -static src/allocsight.cpp -lole32 -loleaut32 -luuid -o allocsight.exe
+g++ -O3 -s -std=c++17 -municode -static src/allocsight.cpp -lole32 -loleaut32 -lportabledeviceguids -luuid -ladvapi32 -lshell32 -o allocsight.exe
 ```
 
 ### 方式二：CMake（支持 MSVC 或 MinGW-w64）

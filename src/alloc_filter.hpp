@@ -5,6 +5,7 @@
 #pragma once
 #include "alloc_types.hpp"
 #include <string_view>
+#include <unordered_map>
 
 namespace allocsight {
 
@@ -51,6 +52,7 @@ public:
     explicit QueryFilter(const std::string& expr = "", const std::vector<FileCategory>& categories = defaultFileCategories())
         : rawExpr_(expr), categories_(categories) {
         nowTicks_ = fileTimeToTicks(nowFileTime());
+        buildCategoryExtIndex();
         parseExpression(expr);
     }
 
@@ -126,69 +128,25 @@ public:
     }
 
     bool matchesFile(const FsNode* node) const {
-        if (empty_ || !node->isFile()) return true;
+        return matchesFileInternal(node, false, true);
+    }
 
-        std::wstring_view fname = node->name;
+    FsNodePtr applyToTree(const FsNode* root, bool hasHardLinks = false) const {
+        if (!root) return nullptr;
+        auto outArena = std::make_unique<NodeArena>();
+        std::vector<FsNode*> keptStack;
+        keptStack.reserve(1024);
 
-        for (const auto& exMask : excludeFileGlobsW_) {
-            if (wildcardMatchW(fname, exMask)) return false;
-        }
-
-        if (!includeFileGlobsW_.empty()) {
-            bool anyMatch = false;
-            for (const auto& inMask : includeFileGlobsW_) {
-                if (wildcardMatchW(fname, inMask)) {
-                    anyMatch = true;
+        bool rootDirMatched = includeDirGlobsW_.empty();
+        if (!rootDirMatched && !root->isVolume()) {
+            for (const auto& inD : includeDirGlobsW_) {
+                if (wildcardMatchW(root->name, inD)) {
+                    rootDirMatched = true;
                     break;
                 }
             }
-            if (!anyMatch) return false;
         }
 
-        if (!excludeDirGlobsW_.empty() || !includeDirGlobsW_.empty()) {
-            bool matchedDir = includeDirGlobsW_.empty();
-            for (const FsNode* cur = node->parent; cur != nullptr; cur = cur->parent) {
-                if (!cur->isVolume()) {
-                    std::wstring_view dname = cur->name;
-                    for (const auto& exD : excludeDirGlobsW_) {
-                        if (wildcardMatchW(dname, exD)) return false;
-                    }
-                    if (!matchedDir) {
-                        for (const auto& inD : includeDirGlobsW_) {
-                            if (wildcardMatchW(dname, inD)) {
-                                matchedDir = true;
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-            if (!matchedDir) return false;
-        }
-
-        for (const auto& pred : metricPredicates_) {
-            uint64_t actual = extractNodeMetric(node, pred.kind);
-            if (pred.isUpperBound) {
-                if (actual > pred.threshold) return false;
-            } else {
-                if (actual < pred.threshold) return false;
-            }
-        }
-
-        for (const auto& attrPred : attrPredicates_) {
-            bool hasAttr = attrPred.matchAltStream
-                ? node->isAltStream
-                : ((node->winAttrs & attrPred.winAttrMask) != 0);
-            if (attrPred.mustBeAbsent && hasAttr) return false;
-            if (!attrPred.mustBeAbsent && !hasAttr) return false;
-        }
-
-        return true;
-    }
-
-    FsNodePtr applyToTree(const FsNode* root) const {
-        if (!root) return nullptr;
-        auto outArena = std::make_unique<NodeArena>();
         FsNode* out = outArena->create<FsNode>();
         out->kind = root->kind;
         wchar_t* rootNameBuf = outArena->copyWideString(root->name.data(), root->name.size());
@@ -203,20 +161,22 @@ public:
         out->volumeTotalBytes = root->volumeTotalBytes;
         out->volumeFreeBytes = root->volumeFreeBytes;
 
-        std::vector<FsNode*> kept;
-        kept.reserve(root->children.size());
+        const size_t base = keptStack.size();
         for (const auto& c : root->children) {
-            FsNode* fc = cloneSubtree(c, false, *outArena);
+            FsNode* fc = cloneSubtree(c, false, rootDirMatched, hasHardLinks, *outArena, keptStack);
             if (fc) {
                 fc->parent = out;
-                kept.push_back(fc);
+                keptStack.push_back(fc);
             }
         }
-        if (!kept.empty()) {
-            FsNode** ptrArray = outArena->allocNodePointers(kept.size());
-            std::memcpy(ptrArray, kept.data(), kept.size() * sizeof(FsNode*));
-            out->children.assignFromArena(ptrArray, static_cast<uint32_t>(kept.size()));
+        const size_t nKept = keptStack.size() - base;
+        if (nKept > 0) {
+            FsNode** ptrArray = outArena->allocNodePointers(nKept);
+            std::memcpy(ptrArray, keptStack.data() + base, nKept * sizeof(FsNode*));
+            out->children.assignFromArena(ptrArray, static_cast<uint32_t>(nKept));
         }
+        keptStack.resize(base);
+
         if (out->children.empty() && root->isContainer() && !root->isVolume() && !excludeDirGlobsW_.empty()) {
             return nullptr;
         }
@@ -224,16 +184,39 @@ public:
         return FsNodePtr(out, FsNodeDeleter{std::move(outArena)});
     }
 
+    size_t categoryCount() const noexcept { return categories_.size(); }
+
+    const std::string& categoryName(size_t idx) const {
+        static const std::string kOther = "Other / Unclassified";
+        return (idx < categories_.size()) ? categories_[idx].name : kOther;
+    }
+
+    // O(1) category lookup by pre-lowercased extension (without leading '.')
+    size_t classifyLowerExt(std::string_view lowerExt) const {
+        if (lowerExt.empty()) return categories_.size();
+        const size_t* p = extToCategory_.find(lowerExt);
+        return p ? *p : categories_.size();
+    }
+
     std::string classifyFile(std::wstring_view fileName) const {
         auto dot = fileName.find_last_of(L'.');
-        if (dot == std::wstring::npos || dot + 1 >= fileName.size()) return "Other / Unclassified";
-        std::string ext = asciiLower(wideToUtf8(fileName.substr(dot + 1)));
-        for (const auto& cat : categories_) {
-            for (const auto& e : cat.extensions) {
-                if (e == ext) return cat.name;
+        if (dot == std::wstring_view::npos || dot + 1 >= fileName.size()) return "Other / Unclassified";
+        std::wstring_view extW = fileName.substr(dot + 1);
+        // Fast stack-buffered ASCII path (zero heap allocs & zero WideCharToMultiByte)
+        if (extW.size() <= 48) {
+            char buf[48];
+            bool allAscii = true;
+            for (size_t i = 0; i < extW.size(); ++i) {
+                wchar_t wc = extW[i];
+                if (wc > 127) { allAscii = false; break; }
+                buf[i] = (wc >= L'A' && wc <= L'Z') ? static_cast<char>(wc - L'A' + L'a') : static_cast<char>(wc);
+            }
+            if (allAscii) {
+                return categoryName(classifyLowerExt(std::string_view(buf, extW.size())));
             }
         }
-        return "Other / Unclassified";
+        std::string ext = asciiLower(wideToUtf8(extW));
+        return categoryName(classifyLowerExt(ext));
     }
 
 private:
@@ -263,9 +246,85 @@ private:
         return 0ULL;
     }
 
-    FsNode* cloneSubtree(const FsNode* node, bool isRoot, NodeArena& arena) const {
+    void buildCategoryExtIndex() {
+        extToCategory_.clear();
+        for (size_t ci = 0; ci < categories_.size(); ++ci) {
+            for (const auto& ext : categories_[ci].extensions) {
+                extToCategory_.getOrInsert(ext) = ci;
+            }
+        }
+    }
+
+    bool matchesFileInternal(const FsNode* node, bool skipDirChecks, bool ancestorDirMatched) const {
+        if (empty_ || !node->isFile()) return true;
+
+        // 1. Cheap O(1) integer metric predicates first (rejects 99%+ of files in a few cycles)
+        for (const auto& pred : metricPredicates_) {
+            uint64_t actual = extractNodeMetric(node, pred.kind);
+            if (pred.isUpperBound) {
+                if (actual > pred.threshold) return false;
+            } else {
+                if (actual < pred.threshold) return false;
+            }
+        }
+
+        // 2. Cheap O(1) bitmask attribute predicates
+        for (const auto& attrPred : attrPredicates_) {
+            bool hasAttr = attrPred.matchAltStream
+                ? node->isAltStream
+                : ((node->winAttrs & attrPred.winAttrMask) != 0);
+            if (attrPred.mustBeAbsent && hasAttr) return false;
+            if (!attrPred.mustBeAbsent && !hasAttr) return false;
+        }
+
+        // 3. Top-down ancestor directory check (already tracked when called from cloneSubtree)
+        if (skipDirChecks) {
+            if (!ancestorDirMatched) return false;
+        } else if (!excludeDirGlobsW_.empty() || !includeDirGlobsW_.empty()) {
+            bool matchedDir = includeDirGlobsW_.empty();
+            for (const FsNode* cur = node->parent; cur != nullptr; cur = cur->parent) {
+                if (!cur->isVolume()) {
+                    std::wstring_view dname = cur->name;
+                    for (const auto& exD : excludeDirGlobsW_) {
+                        if (wildcardMatchW(dname, exD)) return false;
+                    }
+                    if (!matchedDir) {
+                        for (const auto& inD : includeDirGlobsW_) {
+                            if (wildcardMatchW(dname, inD)) {
+                                matchedDir = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if (!matchedDir) return false;
+        }
+
+        // 4. Filename wildcard globs last
+        std::wstring_view fname = node->name;
+        for (const auto& exMask : excludeFileGlobsW_) {
+            if (wildcardMatchW(fname, exMask)) return false;
+        }
+
+        if (!includeFileGlobsW_.empty()) {
+            bool anyMatch = false;
+            for (const auto& inMask : includeFileGlobsW_) {
+                if (wildcardMatchW(fname, inMask)) {
+                    anyMatch = true;
+                    break;
+                }
+            }
+            if (!anyMatch) return false;
+        }
+
+        return true;
+    }
+
+    FsNode* cloneSubtree(const FsNode* node, bool isRoot, bool ancestorDirMatched,
+                         bool hasHardLinks, NodeArena& arena, std::vector<FsNode*>& keptStack) const {
         if (node->isFile()) {
-            if (!matchesFile(node)) return nullptr;
+            if (!matchesFileInternal(node, true, ancestorDirMatched)) return nullptr;
             FsNode* copy = arena.create<FsNode>();
             copy->kind = node->kind;
             wchar_t* nameBuf = arena.copyWideString(node->name.data(), node->name.size());
@@ -283,10 +342,43 @@ private:
         }
 
         if (node->isContainer()) {
+            // Subtree size pruning: if entire directory is smaller than minimum size bound, no file inside can match
+            if (minLogicalBound_ > 0) {
+                uint64_t dirLog = (node->logicalBytes > 0) ? static_cast<uint64_t>(node->logicalBytes) : 0ULL;
+                if (dirLog < minLogicalBound_) return nullptr;
+            }
+            if (!hasHardLinks && minAllocatedBound_ > 0) {
+                uint64_t dirAlloc = (node->allocatedBytes > 0) ? static_cast<uint64_t>(node->allocatedBytes) : 0ULL;
+                if (dirAlloc < minAllocatedBound_) return nullptr;
+            }
+
             if (!isRoot && !node->isVolume() && !excludeDirGlobsW_.empty()) {
                 for (const auto& exD : excludeDirGlobsW_) {
                     if (wildcardMatchW(node->name, exD)) return nullptr;
                 }
+            }
+
+            bool dirMatched = ancestorDirMatched;
+            if (!dirMatched && !node->isVolume()) {
+                for (const auto& inD : includeDirGlobsW_) {
+                    if (wildcardMatchW(node->name, inD)) {
+                        dirMatched = true;
+                        break;
+                    }
+                }
+            }
+
+            // Defer arena node allocation until at least one descendant matches (zero wasted arena memory!)
+            const size_t base = keptStack.size();
+            for (const auto& c : node->children) {
+                FsNode* fc = cloneSubtree(c, false, dirMatched, hasHardLinks, arena, keptStack);
+                if (fc) {
+                    keptStack.push_back(fc);
+                }
+            }
+            const size_t nKept = keptStack.size() - base;
+            if (nKept == 0 && !isRoot) {
+                return nullptr;
             }
 
             FsNode* copy = arena.create<FsNode>();
@@ -303,22 +395,16 @@ private:
             copy->volumeTotalBytes = node->volumeTotalBytes;
             copy->volumeFreeBytes = node->volumeFreeBytes;
 
-            std::vector<FsNode*> kept;
-            kept.reserve(node->children.size());
-            for (const auto& c : node->children) {
-                FsNode* fc = cloneSubtree(c, false, arena);
-                if (fc) {
+            if (nKept > 0) {
+                FsNode** ptrArray = arena.allocNodePointers(nKept);
+                for (size_t i = 0; i < nKept; ++i) {
+                    FsNode* fc = keptStack[base + i];
                     fc->parent = copy;
-                    kept.push_back(fc);
+                    ptrArray[i] = fc;
                 }
+                copy->children.assignFromArena(ptrArray, static_cast<uint32_t>(nKept));
             }
-            if (!kept.empty()) {
-                FsNode** ptrArray = arena.allocNodePointers(kept.size());
-                std::memcpy(ptrArray, kept.data(), kept.size() * sizeof(FsNode*));
-                copy->children.assignFromArena(ptrArray, static_cast<uint32_t>(kept.size()));
-            }
-
-            if (copy->children.empty() && !isRoot) return nullptr;
+            keptStack.resize(base);
             return copy;
         }
         return nullptr;
@@ -464,7 +550,15 @@ private:
             double scaled = val * static_cast<double>(byteScale);
             if (!std::isfinite(scaled) || scaled > static_cast<double>(UINT64_MAX)) return false;
             uint64_t threshold = static_cast<uint64_t>(scaled);
-            metricPredicates_.push_back(MetricPredicate{kind, (op == '<'), threshold});
+            bool isUpper = (op == '<');
+            if (!isUpper) {
+                if (kind == MetricKind::AllocatedBytes && threshold > minAllocatedBound_) {
+                    minAllocatedBound_ = threshold;
+                } else if (kind == MetricKind::LogicalBytes && threshold > minLogicalBound_) {
+                    minLogicalBound_ = threshold;
+                }
+            }
+            metricPredicates_.push_back(MetricPredicate{kind, isUpper, threshold});
             return true;
         }
 
@@ -550,6 +644,10 @@ private:
 
     std::vector<MetricPredicate> metricPredicates_;
     std::vector<AttributePredicate> attrPredicates_;
+
+    uint64_t minAllocatedBound_ = 0;
+    uint64_t minLogicalBound_   = 0;
+    FlatStringMap<size_t> extToCategory_;
 };
 
 } // namespace allocsight

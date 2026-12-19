@@ -126,10 +126,10 @@ function Measure-Scanner([string]$Name, [int]$Iterations, [scriptblock]$Action) 
 
 Write-Host "[2/3] Running Warm-Cache Benchmarks ($Runs runs per tool) ..." -ForegroundColor Cyan
 $results = @()
-$results += Measure-Scanner "AllocSight v1.1.3 (-t 16, tree -d 1 -j -q)" $Runs { & $AllocExe tree $CorpusDir -t 16 -d 1 -j -q }
-$results += Measure-Scanner "AllocSight v1.1.3 (-t 4, tree -d 1 -j -q)"  $Runs { & $AllocExe tree $CorpusDir -t 4  -d 1 -j -q }
-$results += Measure-Scanner "AllocSight v1.1.3 (-t 2, tree -d 1 -j -q)"  $Runs { & $AllocExe tree $CorpusDir -t 2  -d 1 -j -q }
-$results += Measure-Scanner "AllocSight v1.1.3 (-t 1, tree -d 1 -j -q)"  $Runs { & $AllocExe tree $CorpusDir -t 1  -d 1 -j -q }
+$results += Measure-Scanner "AllocSight v1.2.0 (-t 16, tree -d 1 -j -q)" $Runs { & $AllocExe tree $CorpusDir -t 16 -d 1 -j -q }
+$results += Measure-Scanner "AllocSight v1.2.0 (-t 4, tree -d 1 -j -q)"  $Runs { & $AllocExe tree $CorpusDir -t 4  -d 1 -j -q }
+$results += Measure-Scanner "AllocSight v1.2.0 (-t 2, tree -d 1 -j -q)"  $Runs { & $AllocExe tree $CorpusDir -t 2  -d 1 -j -q }
+$results += Measure-Scanner "AllocSight v1.2.0 (-t 1, tree -d 1 -j -q)"  $Runs { & $AllocExe tree $CorpusDir -t 1  -d 1 -j -q }
 $results += Measure-Scanner "Robocopy (/L /MT:16 /S /BYTES)" $Runs { robocopy.exe $CorpusDir NULL /L /S /NJH /BYTES /MT:16 /NFL /NDL /NP }
 $results += Measure-Scanner "PowerShell 7 (.NET EnumerateFiles)" $Runs {
     $sum = 0L

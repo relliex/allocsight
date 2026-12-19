@@ -26,9 +26,9 @@
 
 ## Overview
 
-**AllocSight** is a high-concurrency, zero-dependency command-line disk allocation analyzer and automated space reclamation engine for Windows. Written in native C++17 directly against the Win32 File Management APIs, it is engineered for software developers, systems administrators, and autonomous AI agents that require sub-second storage telemetry without graphical rendering overhead.
+**AllocSight** is a high-concurrency, zero-dependency command-line disk allocation analyzer and precision AI space cleanup engine for Windows PCs and connected Android smartphones. Written in native C++17 directly against Windows NT/Win32 kernel APIs, raw NTFS `$MFT` records, Windows Portable Devices (WPD/MTP), and Android Debug Bridge (ADB), it is engineered for software developers, systems administrators, and autonomous AI agents that require sub-second storage telemetry without graphical rendering overhead.
 
-Unlike conventional directory size utilities that report only logical file lengths (`nFileSizeLow` / `nFileSizeHigh`), AllocSight computes true **physical NTFS cluster allocations**, accurately accounting for filesystem cluster alignment, NTFS LZNT1/XPRESS compression, sparse file regions, cloud-only recall placeholders, and alternate data streams (ADS).
+Unlike conventional directory size utilities that report only logical file lengths (`nFileSizeLow` / `nFileSizeHigh`), AllocSight computes true **physical NTFS cluster allocations**, accurately accounting for filesystem cluster alignment, NTFS LZNT1/XPRESS compression, Windows CompactOS (`WofCompressedData`), sparse file regions, cloud-only recall placeholders, hard links, and alternate data streams (ADS).
 
 ![AllocSight Terminal Output](assets/terminal-demo.png?v=1.1.3-2)
 
@@ -36,21 +36,24 @@ Unlike conventional directory size utilities that report only logical file lengt
 
 ## Core Capabilities
 
-1. **Multi-Threaded Kernel Directory Enumeration**
-   Dispatches an 8-to-16 worker thread pool over a lock-minimized work queue (`ParallelScanner`). Each worker invokes `FindFirstFileExW` with `FindExInfoBasic` (omitting 8.3 short-name lookups) and `FIND_FIRST_EX_LARGE_FETCH` (enabling large kernel directory buffer reads).
-2. **True Physical Cluster Allocation Accounting**
-   - Aligns file allocations to the target volume's exact cluster size (`GetDiskFreeSpaceW`).
-   - Queries actual on-disk compressed/sparse extents via `GetCompressedFileSizeW` when `FILE_ATTRIBUTE_COMPRESSED` or `FILE_ATTRIBUTE_SPARSE_FILE` is present.
-   - Identifies cloud-only storage placeholders (`FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS`, `FILE_ATTRIBUTE_RECALL_ON_OPEN`, `FILE_ATTRIBUTE_OFFLINE`) as `0` local bytes to prevent inflated usage metrics on OneDrive or cloud-mounted volumes.
-   - Optionally enumerates secondary NTFS Alternate Data Streams (`:$DATA`) using documented `FindFirstStreamW` / `FindNextStreamW` APIs (`--ads`).
+1. **2x2 Dual Entry Architecture (PC & Mobile)**
+   - **PC Mode 1 — Non-Admin (`--non-admin`, default)**: Zero UAC prompts; uses dynamically resolved `ntdll.dll` `NtOpenFile` parent-relative directory handles and `NtQueryDirectoryFile` (`FileFullDirectoryInformation` / `FileIdFullDirectoryInformation`) with automatic Win32 fallback.
+   - **PC Mode 2 — Administrator / Raw NTFS `$MFT` (`--admin` / `--mft`)**: Streams raw NTFS Master File Table extents in 4 MB sequential DMA chunks overlapped with zero-malloc parallel parsing (`accessErrors = 0`, full `C:\` system visibility). When invoked by an AI agent or standard user, AllocSight automatically triggers the official Windows UAC consent prompt via `ShellExecuteExW("runas")` and relays elevated stdout/stderr/JSON/exit code back to the calling terminal (pass `--no-elevate` in headless CI).
+   - **Mobile Mode 1 — Android ADB (`"adb:0"`, `"adb:<IP>:<PORT>"`, `--adb`)**: Full 100% phone storage audit combining `df -k`, `dumpsys diskstats`, `pm list packages` (orphaned uninstalled app detection), and single-process zero-fork `find -printf` across `/sdcard` (including `Android/data` and `Android/obb`) over USB or wireless ADB.
+   - **Mobile Mode 2 — No-ADB MTP/WPD (`"mtp:0"` / `"wpd:0"`, `--no-adb`)**: Zero USB debugging required; cross-folder 512-object bulk property coalescing (`IPortableDevicePropertiesBulk`), automatic `fast-5key` mode, and resilient USB stall recovery.
+   - **Unified Auto-Entry**: Target `"mobile:0" --unlocaldisk` (or `--mode <auto|non-admin|admin|mft|adb|no-adb|mtp>`) to auto-select online ADB and seamlessly fall back to No-ADB MTP.
+2. **True Physical Cluster Allocation & Zero-Open Hardlink Dedup**
+   - Aligns file allocations to exact volume cluster geometry (`GetDiskFreeSpaceW`), queries NTFS compressed/sparse/WOF CompactOS physical bytes, and treats un-hydrated cloud recall placeholders as `0 B` local disk usage.
+   - `--hardlinks` reads 64-bit NTFS `FileId` inline from `FileIdFullDirectoryInformation` (or `$MFT` records) into 64 sharded open-addressing `FlatUint64Set` tables — zero extra `CreateFileW` calls per file.
+   - `--ads` inspects secondary NTFS Alternate Data Streams (`:$DATA`) via `FindFirstStreamW` or raw `$MFT` `$DATA` attributes.
 3. **Reparse Point Cycle Prevention**
-   Inspects `WIN32_FIND_DATAW::dwReserved0` against `<winnt.h>` name-surrogate reparse macros (`IsReparseTagNameSurrogate`, `IO_REPARSE_TAG_SYMLINK`, `IO_REPARSE_TAG_MOUNT_POINT`) to prevent infinite directory recursion across symbolic links and volume mount junctions.
-4. **Heuristic Space Reclamation Engine**
-   Classifies reclaimable disk space into two actionable tiers:
-   - **`[SAFE]`**: Deterministic package caches (`uv`, `pip`, `conda/pkgs`, `npm/_cacache`, `pnpm-cache`), shader caches (`DXCache`, `ShaderCache`), crash dumps, and orphaned staging directories.
-   - **`[REVIEW]`**: Archives that have already been extracted into a sibling directory of the same stem name, duplicate backup directories, rebuildable build artifacts (`target`, `node_modules`, `.venv`), and stale large files unmodified for more than 180 days.
+   Inspects reparse tags against `<winnt.h>` name-surrogate macros (`IsReparseTagNameSurrogate`, `IO_REPARSE_TAG_SYMLINK`, `IO_REPARSE_TAG_MOUNT_POINT`) to prevent infinite directory recursion across symbolic links and volume mount junctions.
+4. **3-Tier Precision AI Cleanup Engine (`[SAFE]` / `[REVIEW]` / `[PROTECTED]`)**
+   - **`[SAFE]`**: Deterministic caches (`uv`, `pip`, `conda/pkgs`, `npm/_cacache`, `pnpm-cache`, `DXCache`, `ShaderCache`), recycle bins, mobile thumbnail caches (`.thumbnails`, `.photoShare\thumb`), clearable Android app caches, orphaned game OBBs of uninstalled apps, rotated logs, and crash dumps.
+   - **`[REVIEW]`**: Extracted archives, duplicate copy folders, rebuildable build artifacts (`node_modules`, `.venv`, `target`), messenger media folders, `.apk`/`.exe`/`.msi` installers, orphaned `Android/data` leftovers, and stale large files (zero double-counting when `[SAFE]` items reside inside `[REVIEW]` folders).
+   - **`[PROTECTED]`**: Explicit personal data guardrails (`DCIM\Camera`, `CallRecord`/`Recordings`, `Documents`, device backups) that are excluded from automatic cleanup and emitted under `"protectedPaths"` in JSON and Markdown reports so AI agents never delete irreplaceable user files.
 5. **Direct-Navigation Markdown & JSON Reports**
-   Generates structured Markdown tables (`allocsight report`) and machine-readable JSON payloads (`-j`) where every directory and file path is accompanied by an RFC 8089 percent-encoded `file:///` URI for single-click navigation in modern IDEs and Markdown viewers.
+   Generates structured Markdown tables (`allocsight report`) and machine-readable JSON payloads (`-j`) with RFC 8089 percent-encoded `file:///` URIs and full execution `telemetry`.
 
 ---
 
@@ -62,13 +65,14 @@ The codebase is organized as a header-modular C++17 pipeline under [`src/`](src/
 
 | Module | Primary Responsibility |
 | :--- | :--- |
-| [`src/alloc_types.hpp`](src/alloc_types.hpp) | `NodeArena` chunk pool (`64 KB`–`1 MB`), trivially destructible `FsNode` (`104 B`) with `FsNodePtr` deleter, `VolumeMetrics` cluster geometry, `ScanSummary`, `SeBackupPrivilege` token acquisition, safe numeric parsers, and RFC 8089 URI encoding (`file:///`, `wpd:///`, `adb:///`). |
-| [`src/alloc_scanner.hpp`](src/alloc_scanner.hpp) | `ParallelScanner` adaptive multi-threaded work queue, Win32 `FindFirstFileExW` large-fetch enumeration, 64-shard hardlink deduplication, reparse-point loop guards, and `NtfsStreamInspector` (`FindFirstStreamW`). |
-| [`src/alloc_wpd.hpp`](src/alloc_wpd.hpp) | `WpdManager` & `WpdScanner` zero-dependency COM traversal for MTP/WPD portable devices (`--unlocaldisk`) with RAII `ComScope` lifecycle management. |
-| [`src/alloc_adb.hpp`](src/alloc_adb.hpp) | `AdbManager` & `AdbScanner` Android ADB storage breakdown (`dumpsys diskstats` + `stat` leftover detection) with handle-restricted `CreateProcessW` execution and per-serial snapshot caching. |
-| [`src/alloc_filter.hpp`](src/alloc_filter.hpp) | `QueryFilter` non-recursive two-pointer wildcard matcher (`wildcardMatch`), `MetricPredicate` & `AttributePredicate` evaluation pipeline, hardlink-preserving subtree pruning, and safe bounds parsing. |
-| [`src/alloc_views.hpp`](src/alloc_views.hpp) | `ReportEngine` output formatters (`drives`, `tree`, `top`, `categories`, `analyze`, `report`), structured JSON `"telemetry"` emission, and heuristic space reclamation rules. |
-| [`src/allocsight.cpp`](src/allocsight.cpp) | Wide-character CLI entry point (`wmain`), single-pass option parser, JSON error reporting, and execution telemetry summary. |
+| [`src/alloc_types.hpp`](src/alloc_types.hpp) | `NodeArena` chunk pool (`64 KB`–`1 MB`), trivially destructible `FsNode` (`104 B`) with `FsNodePtr`, 2-level skew-aware `aggregateParallel()`, `FlatUint64Set` / `FlatStringMap`, `VolumeMetrics`, `ScanSummary`, elevation & privilege helpers (`SeBackupPrivilege`, `SeManageVolumePrivilege`), and RFC 8089 URI encoding. |
+| [`src/alloc_scanner.hpp`](src/alloc_scanner.hpp) | `ParallelScanner` native NT relative-handle directory traversal (`NtOpenFile` + `NtQueryDirectoryFile` with automatic `FindFirstFileExW` fallback), zero-`CreateFileW` 64-shard hardlink deduplication, reparse-point loop guards, and `NtfsStreamInspector`. |
+| [`src/alloc_mft.hpp`](src/alloc_mft.hpp) | `MftScanner` Admin-mode raw NTFS `$MFT` sequential 4 MB DMA + zero-malloc parallel parser (USA fixups, extension record merging, DOS 8.3 suppression, hardlink dedup, ADS, and CompactOS `WofCompressedData`). |
+| [`src/alloc_wpd.hpp`](src/alloc_wpd.hpp) | `WpdManager` & `WpdScanner` zero-dependency No-ADB MTP/WPD engine (`mtp:` / `wpd:`) featuring cross-folder 512-object bulk coalescing (`IPortableDevicePropertiesBulk`), `fast-5key` mode, read-only sessions, and USB stall/disconnect recovery. |
+| [`src/alloc_adb.hpp`](src/alloc_adb.hpp) | `AdbManager` & `AdbScanner` Android ADB full-storage engine (`adb:0`, `adb:<IP>:<PORT>`) combining `df -k`, `dumpsys diskstats`, `pm list packages` orphan detection, and single-process zero-fork `find -printf` `/sdcard` tree reconstruction. |
+| [`src/alloc_filter.hpp`](src/alloc_filter.hpp) | `QueryFilter` non-recursive wildcard matcher, `FlatStringMap` extension lookup, lower-bound size subtree pruning, numeric-first predicate evaluation, and hardlink-preserving filtering. |
+| [`src/alloc_views.hpp`](src/alloc_views.hpp) | `ReportEngine` output formatters (`drives`, `tree`, `top`, `categories`, `analyze`, `report`), online Top-K heap pruning, O(1) category buckets, 3-tier `[SAFE]`/`[REVIEW]`/`[PROTECTED]` heuristics, and structured JSON telemetry. |
+| [`src/allocsight.cpp`](src/allocsight.cpp) | Wide-character CLI entry point (`wmain`), 2x2 dual-entry routing, Windows UAC `ShellExecuteExW("runas")` self-elevation & stdout/JSON relay, and structured error reporting. |
 
 ---
 
@@ -76,25 +80,27 @@ The codebase is organized as a header-modular C++17 pipeline under [`src/`](src/
 
 When AI coding agents (such as Claude Code, Cursor, Codex, Antigravity, or Copilot) execute disk space diagnostics on Windows, they typically invoke shell pipelines (`PowerShell Get-ChildItem`), write one-off scripts (`Python os.walk` / `Node.js fs`), or call general-purpose CLI utilities.
 
-To evaluate real-world performance with 100% rigor and zero fabrication, a deterministic test corpus of **100,000 files across 1,101 directories** (`1,100` nested subdirectories + root) was generated on an NTFS volume with default 4 KB clusters (512 bytes per file: **48.8 MB logical data vs. 390.6 MB physical cluster allocation**). Wall-clock latency was measured on **Windows 11 x64 NVMe SSD (Intel Core i5-12500H, 12C/16T)** across all locally installed scanners under identical warm-cache conditions (median of 5 runs for fast tools, 2–3 runs for multi-second script scanners; reproducible via [`benchmarks/run_benchmark.ps1`](benchmarks/run_benchmark.ps1)):
+To evaluate real-world performance with 100% rigor and zero fabrication, a deterministic test corpus of **100,000 files across 1,101 directories** (`1,100` nested subdirectories + root) was generated on an NTFS volume with default 4 KB clusters (512 bytes per file: **48.8 MB logical data vs. 390.6 MB physical cluster allocation**). Wall-clock latency was measured on **Windows 11 x64 NVMe SSD (12C/16T)** across all locally installed scanners under identical warm-cache conditions (median of 5 runs for fast tools, 2–3 runs for multi-second script scanners; reproducible via [`benchmarks/run_benchmark.ps1`](benchmarks/run_benchmark.ps1)):
 
-![AllocSight Benchmark Comparison](assets/benchmark.png?v=1.1.3-2)
+![AllocSight Benchmark Comparison](assets/benchmark.png?v=1.2.0)
 
 | Tool / Execution Method | Wall-Clock Latency | Throughput | Relative Speed | Physical Cluster Size (390.6 MB) | Structured JSON Output | Loop & Cloud Recall Safety |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **AllocSight v1.1.3 (`-t 16`)** | **78.1 ms** | **1,280,410 files/s** | **1.00x (Baseline)** | **Exact (Dual Physical + Logical)** | **Built-in (`file:///` + `telemetry`)** | **Kernel surrogate check + 0 B cloud recall** |
-| **AllocSight v1.1.3 (`-t 4`)** | **112.3 ms** | 890,472 files/s | 1.44x slower | **Exact (Dual Physical + Logical)** | **Built-in (`file:///` + `telemetry`)** | **Kernel surrogate check + 0 B cloud recall** |
-| **AllocSight v1.1.3 (`-t 2`)** | **137.0 ms** | 729,927 files/s | 1.75x slower | **Exact (Dual Physical + Logical)** | **Built-in (`file:///` + `telemetry`)** | **Kernel surrogate check + 0 B cloud recall** |
-| **Robocopy (`/L /S /BYTES /MT:16`)** | **188.8 ms** | 529,661 files/s | 2.42x slower | Logical only (48.8 MB) | No (Flat summary text only) | Built-in traversal |
-| **PowerShell 7.6 (`.NET EnumerateFiles`)** | **199.4 ms** | 501,505 files/s | 2.55x slower | Logical only (48.8 MB) | No (Requires script) | Crashes on ACL denial without custom catch |
-| **AllocSight v1.1.3 (`-t 1`)** | **216.0 ms** | 462,963 files/s | 2.77x slower | **Exact (Dual Physical + Logical)** | **Built-in (`file:///` + `telemetry`)** | **Kernel surrogate check + 0 B cloud recall** |
-| **Python 3.13.3 (`os.scandir` + cached stat)** | **330.9 ms** | 302,206 files/s | 4.24x slower | Logical only (48.8 MB) | Requires custom script | Single-threaded GIL bound |
-| **CMD (`cmd.exe /c dir /s /a /-c`)** | **981.0 ms** | 101,937 files/s | 12.56x slower | Logical only (48.8 MB) | No (Overwhelms context window) | Prone to loop / deep path errors |
-| **PowerShell 7.6 (`Get-ChildItem -Recurse`)** | **1,557.5 ms** | 64,205 files/s | 19.94x slower | Logical only (48.8 MB) | No (`FileInfo` pipeline overhead) | Traverses junctions by default; high memory |
-| **Python 3.13.3 (`os.walk` + `os.path.getsize`)** | **12,199.2 ms** | 8,197 files/s | 156.20x slower | Logical only (48.8 MB) | Requires custom script | Triggers 100,000 `GetFileAttributesExW` calls |
-| **Node.js v24.19 (`fs.readdirSync` + stat)** | **12,291.1 ms** | 8,136 files/s | 157.38x slower | Logical only (48.8 MB) | Requires custom script | `Dirent` lacks size; triggers 100k stat syscalls |
+| **AllocSight v1.2.0 (`-t 16`)** | **62.9 ms** *(45.2 ms scan)* | **1,589,825 files/s** | **1.00x (Baseline)** | **Exact (Dual Physical + Logical)** | **Built-in (`file:///` + `telemetry`)** | **Kernel surrogate check + 0 B cloud recall** |
+| **AllocSight v1.2.0 (`-t 4`)** | **82.6 ms** | **1,210,654 files/s** | 1.31x slower | **Exact (Dual Physical + Logical)** | **Built-in (`file:///` + `telemetry`)** | **Kernel surrogate check + 0 B cloud recall** |
+| **AllocSight v1.2.0 (`-t 2`)** | **130.5 ms** | 766,284 files/s | 2.07x slower | **Exact (Dual Physical + Logical)** | **Built-in (`file:///` + `telemetry`)** | **Kernel surrogate check + 0 B cloud recall** |
+| **Robocopy (`/L /S /BYTES /MT:16`)** | **188.8 ms** | 529,661 files/s | 3.00x slower | Logical only (48.8 MB) | No (Flat summary text only) | Built-in traversal |
+| **PowerShell 7.6 (`.NET EnumerateFiles`)** | **199.4 ms** | 501,505 files/s | 3.17x slower | Logical only (48.8 MB) | No (Requires script) | Crashes on ACL denial without custom catch |
+| **AllocSight v1.2.0 (`-t 1`)** | **201.6 ms** | 496,032 files/s | 3.21x slower | **Exact (Dual Physical + Logical)** | **Built-in (`file:///` + `telemetry`)** | **Kernel surrogate check + 0 B cloud recall** |
+| **Python 3.13.3 (`os.scandir` + cached stat)** | **330.9 ms** | 302,206 files/s | 5.26x slower | Logical only (48.8 MB) | Requires custom script | Single-threaded GIL bound |
+| **CMD (`cmd.exe /c dir /s /a /-c`)** | **981.0 ms** | 101,937 files/s | 15.60x slower | Logical only (48.8 MB) | No (Overwhelms context window) | Prone to loop / deep path errors |
+| **PowerShell 7.6 (`Get-ChildItem -Recurse`)** | **1,557.5 ms** | 64,205 files/s | 24.76x slower | Logical only (48.8 MB) | No (`FileInfo` pipeline overhead) | Traverses junctions by default; high memory |
+| **Python 3.13.3 (`os.walk` + `os.path.getsize`)** | **12,199.2 ms** | 8,197 files/s | 193.95x slower | Logical only (48.8 MB) | Requires custom script | Triggers 100,000 `GetFileAttributesExW` calls |
+| **Node.js v24.19 (`fs.readdirSync` + stat)** | **12,291.1 ms** | 8,136 files/s | 195.41x slower | Logical only (48.8 MB) | Requires custom script | `Dirent` lacks size; triggers 100k stat syscalls |
 
-> **Real-World Full-Volume Sanity Check (Same Host, Non-Admin `BackupPriv=OFF`)**: Scanning a 465.7 GB NTFS partition containing **2,754,399 files and 333,612 directories** (`367.7 GB` allocated) completed in **26.32 s** (cold cache) and **15.60 s** (warm cache).
+> **Multi-Million-File Full-Volume & Mobile Stress Tests (Anonymized)**:
+> - **Large NTFS Volume (~2.75M files, ~333k directories, warm cache)**: v1.2.0 Non-Admin `win32-nt` dropped `tree` from **14.02 s -> 7.54 s (1.86x faster)**, `top`/`categories`/`analyze` by **1.98x–2.09x**, and `--hardlinks` ran in **7.27 s** with zero extra `CreateFileW` calls; Admin raw `$MFT` mode (`--admin`) completed in **4.96 s (2.83x faster)** with `accessErrors = 0`.
+> - **Android Smartphone (~56k `/sdcard` files + full `/data` partitions)**: Wireless ADB mode scanned 100% of device storage (including `Android/data`, `/data/data`, `/data/app`, and clearable app caches) in **24.05 s** (`accessErrors = 0`); No-ADB MTP mode achieved **5.4x faster** bulk property queries than per-object `GetValues` plus **2.3x faster** per-object metadata fetch in `fast-5key` mode.
 
 ### Multi-Core Scaling & Legacy Device Simulation (1 ~ 16 Worker Threads)
 
@@ -102,10 +108,10 @@ To evaluate how AllocSight performs on older, lower-spec hardware (such as singl
 
 | Hardware Profile / Thread Config | Worker Threads | Latency (100k Files) | Throughput | Speedup vs `-t 1` | Advantage vs. Mainstream Script Scanners |
 | :--- | :---: | :---: | :---: | :---: | :--- |
-| **AllocSight (`-t 1`)** | **1 Thread** (Single-core VM / legacy PC) | **216.0 ms** | 462,963 files/s | 1.00x | **Still 1.5x faster than Python `os.scandir`, 7.2x faster than `Get-ChildItem`, and 56x faster than Node.js/`os.walk`** |
-| **AllocSight (`-t 2`)** | **2 Threads** (Dual-core laptop / low-power) | **137.0 ms** | 729,927 files/s | 1.58x faster | **1.4x faster than 16-thread Robocopy and 2.4x faster than Python `os.scandir`** |
-| **AllocSight (`-t 4`)** | **4 Threads** (Quad-core PC / 4-agent budget) | **112.3 ms** | 890,472 files/s | 1.92x faster | **1.7x faster than Robocopy `/MT:16` while keeping 12 logical cores free** |
-| **AllocSight v1.1.3 (`-t 16`)** | **16 Threads** (Modern multi-core CPU) | **78.1 ms** | **1,280,410 files/s** | **2.77x faster** | **Adaptive top-level work sharing + 64KB–1MB `NodeArena` + trivially destructible `104 B` `FsNode`** |
+| **AllocSight (`-t 1`)** | **1 Thread** (Single-core VM / legacy PC) | **201.6 ms** | 496,032 files/s | 1.00x | **Still 1.6x faster than Python `os.scandir`, 7.7x faster than `Get-ChildItem`, and 60x faster than Node.js/`os.walk`** |
+| **AllocSight (`-t 2`)** | **2 Threads** (Dual-core laptop / low-power) | **130.5 ms** | 766,284 files/s | 1.54x faster | **1.4x faster than 16-thread Robocopy and 2.5x faster than Python `os.scandir`** |
+| **AllocSight (`-t 4`)** | **4 Threads** (Quad-core PC / 4-agent budget) | **82.6 ms** | **1,210,654 files/s** | **2.44x faster** | **2.3x faster than Robocopy `/MT:16` while keeping 12 logical cores free** |
+| **AllocSight v1.2.0 (`-t 16`)** | **16 Threads** (Modern multi-core CPU) | **62.9 ms** | **1,589,825 files/s** | **3.21x faster** | **NT `NtOpenFile` relative handles + `NtQueryDirectoryFile` + 64KB–1MB `NodeArena` + `104 B` `FsNode`** |
 
 ### Multi-Agent & Multi-Drive High-Concurrency Scanning (Agent Topology Guide)
 
@@ -126,9 +132,9 @@ When autonomous AI agent swarms (e.g. multi-agent systems scanning multiple driv
 
 ### Performance Analysis & Architectural Trade-offs
 
-1. **Full Hierarchy & Cluster Accounting in Sub-100 ms (`78.1 ms` for 100k Files)**:
-   Unlike flat scalar counters such as `robocopy /L`, AllocSight builds a complete in-memory `FsNode` hierarchy, aligns every file to its NTFS cluster size (4 KB), checks reparse-point surrogate tags, and formats structured JSON in **78.1 ms** (~1.28M files/s) — **2.4x faster than 16-thread Robocopy** and **2.5x faster than `.NET DirectoryInfo.EnumerateFiles`**.
-   In v1.1.3, adaptive top-level queue sharing eliminates worker starvation on wide directory trees, `NodeArena` scales chunks from `64 KB` up to `1 MB`, and `FsNode` is trimmed to `104 B` trivially destructible memory.
+1. **Full Hierarchy & Cluster Accounting in Sub-65 ms (`62.9 ms` for 100k Files)**:
+   Unlike flat scalar counters such as `robocopy /L`, AllocSight builds a complete in-memory `FsNode` hierarchy, aligns every file to its NTFS cluster size (4 KB), checks reparse-point surrogate tags, and formats structured JSON in **62.9 ms** (~1.59M files/s wall-clock; 45.2 ms / 2.21M files/s internal scan) — **3.00x faster than 16-thread Robocopy** and **3.17x faster than `.NET DirectoryInfo.EnumerateFiles`**.
+   In v1.2.0, `NtOpenFile` parent-relative directory handles and `NtQueryDirectoryFile` bypass Win32 path re-parsing on every subdirectory, while Admin mode (`--admin` / `--mft`) streams the raw NTFS `$MFT` directly via 4 MB sequential DMA.
 2. **Physical Cluster Allocation vs. Logical Size**:
    On NTFS volumes, files occupy full physical clusters (default 4 KB). For 100,000 files of 512 bytes:
    - Tools reporting only logical size show 48.8 MB, understating actual disk usage by 87.5%.
@@ -176,45 +182,61 @@ allocsight <command> [path] [options]
 | `--ads` | *(none)* | `false` | Inspect NTFS Alternate Data Streams via `FindFirstStreamW`. |
 | `--hardlinks` | *(none)* | `false` | Deduplicate NTFS hard links (avoids double counting in WinSxS/system folders). |
 | `--logical` | *(none)* | `false` | Sort and report by logical byte length instead of cluster-allocated size. |
-| `--unlocaldisk` | *(none)* | `false` | Enable scanning portable/Android devices (`wpd:` via MTP/WPD or `adb:` via ADB). |
-| `-j`, `--json` | *(none)* | `false` | Emit structured JSON output (including `telemetry` and JSON error objects) for AI agents. |
+| `--non-admin` | *(none)* | `auto` | Force standard Non-Admin `win32-nt` engine (zero UAC prompts). |
+| `--admin`, `--mft` | *(none)* | `auto` | Force Admin raw NTFS `$MFT` DMA engine; automatically prompts official Windows UAC consent if not elevated. |
+| `--no-elevate` | *(none)* | `false` | Fail fast with JSON `requiresAdmin: true` instead of popping a UAC prompt (ideal for headless CI). |
+| `--adb` | *(none)* | `auto` | Force Android ADB deep storage mode (implies `--unlocaldisk`). |
+| `--no-adb`, `--mtp` | *(none)* | `auto` | Force No-ADB bulk WPD/MTP mode without USB debugging (implies `--unlocaldisk`). |
+| `--mode` | `<name>` | `auto` | Unified entry selector: `auto`, `non-admin`, `admin`, `mft`, `adb`, `no-adb`, `mtp`. |
+| `--unlocaldisk` | *(none)* | `false` | Enable scanning portable/Android devices (`mobile:0`, `adb:0`, `adb:<IP>:<PORT>`, `mtp:0`, `wpd:0`). |
+| `-j`, `--json` | *(none)* | `false` | Emit structured JSON output (including `telemetry`, `protectedPaths`, and JSON error objects) for AI agents. |
 | `-q`, `--quiet` | *(none)* | `false` | Suppress scan telemetry summary on `stderr`. |
 
 ### Usage Examples
 
 ```powershell
-# 1. Inspect all logical volumes
+# 1. Inspect all logical volumes (add --unlocaldisk to include connected phones)
 allocsight drives
-
-# 2. Render a 3-level allocation tree of D:\ showing items >= 100 MB
-allocsight tree D:\ -d 3 -m 100mb -n 20
-
-# 3. Identify Top 30 largest individual files on D:\
-allocsight top D:\ --files -n 30
-
-# 4. Run automated cleanup diagnostics on C:\ and export a Markdown report
-allocsight report C:\ -n 40 -o cleanup_report.md -q
-
-# 5. Filter for AI model weights (> 500 MB) modified more than 30 days ago
-allocsight top D:\ --files -f "category:AI Models; allocated>500mb; modified>30days"
-
-# 6. List mounted drives AND connected portable devices (smartphones/MTP)
 allocsight drives --unlocaldisk
 
-# 7. Scan a connected smartphone (e.g., photos folder in internal storage)
-allocsight tree "wpd:0\DCIM" -d 2 -n 20 --unlocaldisk -q
+# 2. Standard Non-Admin PC scan (zero UAC)
+allocsight tree D:\ --non-admin -d 3 -m 100mb -n 20
 
-# 8. Run smart cleanup diagnostics on a phone (APKs, large videos, downloads)
-allocsight analyze "wpd:0" -n 30 --unlocaldisk -q
+# 3. Administrator / Raw NTFS $MFT audit of C:\ (auto-requests UAC confirmation)
+allocsight analyze C:\ --admin -n 40 -j
+allocsight tree C:\ --admin --hardlinks -d 2
+
+# 4. Identify Top 30 largest individual files filtered by AI model weights
+allocsight top D:\ --files -f "category:AI Models; allocated>500mb; modified>30days" -n 30
+
+# 5. Export a clickable Markdown cleanup report with [SAFE] / [REVIEW] / [PROTECTED] tables
+allocsight report C:\ --admin -n 40 -o cleanup_report.md -q
+
+# 6. Unified mobile scan (auto-picks ADB if online, else falls back to No-ADB MTP)
+allocsight analyze "mobile:0" --unlocaldisk -n 30
+
+# 7. Explicit ADB Mode (USB or wireless IP:PORT with auto-connect; 100% /data + /sdcard + orphan apps)
+allocsight tree "adb:0" --unlocaldisk -d 2
+allocsight analyze "adb:192.168.x.x:5555" --unlocaldisk -n 30 -j
+allocsight tree "adb:0/DCIM" --unlocaldisk -d 2
+
+# 8. Explicit No-ADB Mode (MTP/WPD — zero USB debugging required)
+allocsight analyze "mtp:0" --unlocaldisk -n 30
+allocsight tree "mtp:0\Download" --unlocaldisk -d 2
 ```
 
-### Smartphone & Portable Storage Inspection (MTP / WPD)
+### Smartphone & Portable Storage Inspection (Dual Mobile Entry: ADB & No-ADB MTP)
 
-Smartphones connected via USB operate via the Media Transfer Protocol (MTP) within the Windows Portable Devices (WPD) namespace rather than standard block storage volumes with drive letters. AllocSight provides native zero-dependency WPD COM traversal:
+AllocSight provides **two complementary mobile engines** gated behind `--unlocaldisk` (or `--adb` / `--no-adb`):
 
-- **Explicit Safety Gating (`--unlocaldisk`)**: Because MTP devices communicate over serialized USB packet transactions without physical cluster allocation, scanning portable devices strictly requires the `--unlocaldisk` flag.
-- **Multiple Device Safety**: When multiple smartphones are connected, AllocSight never initiates an unbounded multi-device sweep; it lists detected devices and requires targeting a specific index (`wpd:0`, `wpd:1`) or model name (`wpd:Xiaomi`).
-- **Subfolder Targeting**: To avoid battery drain and slow USB transfers, users can directly inspect subtrees like `"wpd:0\DCIM"` or `"wpd:Xiaomi\Download"`.
+- **ADB Mode (`"adb:0"`, `"adb:<IP>:<PORT>"`, `--adb`) — 100% Full-Device Visibility**:
+  - Combines `df -k`, `dumpsys diskstats`, `pm list packages`, and single-process zero-fork `find -printf` across `/storage/emulated/0` (including `Android/data` and `Android/obb`).
+  - Exposes private `/data/data`, `/data/app`, clearable per-app caches (`>= 2 MB`), full `/sdcard` directory trees, and **orphaned folders left behind by uninstalled apps**.
+  - Supports both USB ADB and wireless TCP ADB (`"adb:<IP>:<PORT>"` auto-connects automatically).
+- **No-ADB / MTP Mode (`"mtp:0"` / `"wpd:0"`, `--no-adb`) — Zero USB Debugging Setup**:
+  - Uses Windows Portable Devices COM with **cross-folder 512-object bulk property coalescing**, `fast-5key` mode, read-only sessions, and resilient USB stall/disconnect recovery (`0x802A0006`).
+  - Explicitly reports OS-hidden private `/data` partition bytes (`visibilityNote`) so AI agents never confuse MTP OS visibility limits with missing files.
+- **Unified Entry (`"mobile:0"`) & Subfolder Targeting**: `"mobile:0" --unlocaldisk` automatically selects online ADB when available and falls back cleanly to No-ADB MTP. Both modes support direct subfolder targeting (e.g. `"adb:0/DCIM"`, `"mtp:0\Download"`).
 
 ---
 
@@ -240,9 +262,14 @@ The `analyze` and `report` commands evaluate the scanned `FsNode` hierarchy agai
 | Rule Identifier | Tier | Detection Logic |
 | :--- | :---: | :--- |
 | `recycle_bin` | `SAFE` | Non-empty `$Recycle.Bin` or `RECYCLER` volume containers. |
-| `safe_temp_cache` | `SAFE` | Known cache/temporary directories (`temp`, `tmp`, `cache`, `dxcache`, `_cacache`, `pnpm-cache`, `squirreltemp`, `crashpad`, `shadercache`, `gpucache`) $\ge 10\text{ MB}$. |
+| `mobile_trash_thumbnails` | `SAFE` | Mobile recycle bins and regenerable gallery thumbnail caches (`.RecycleBinHW`, `.Trash`, `.thumbnails`, `.photoShare\thumb` $\ge 1\text{ MB}$). |
+| `android_orphan_obb` | `SAFE` | Orphaned game OBB expansion folders (`Android/obb/<pkg>`) belonging to uninstalled apps (ADB `pm list packages` cross-check). |
+| `safe_temp_cache` | `SAFE` | Known cache/temporary/log directories (`temp`, `cache`, `dxcache`, `_cacache`, `crashpad`, `shadercache`, `xlog`, `flog`, `msflogs`, `ad_cache`) $\ge 10\text{ MB}$ (PC) / $\ge 2\text{ MB}$ (Mobile). |
 | `orphan_staging` | `SAFE` | Interrupted installer staging or temporary browser automation profiles $\ge 20\text{ MB}$. |
-| `logs_and_temp_files` | `SAFE` | Individual `.log`, `.dmp`, `.tmp`, `.bak`, `.old`, `.crdownload`, `.ushaderprecache` files $\ge 10\text{ MB}$. |
+| `logs_and_temp_files` | `SAFE` | Individual `.log`, `.log.*` rotated logs, `.xlog`, `.xcrash`, `.dmp`, `.tmp`, `.bak`, `.old`, `.crdownload`, `.part` files $\ge 10\text{ MB}$ (PC) / $\ge 1\text{ MB}$ (Mobile). |
+| `android_orphan_app_data` | `REVIEW` | Leftover `Android/data/<pkg>` or `Android/media/<pkg>` folders belonging to uninstalled apps (verify no exported user files). |
+| `mobile_app_media_cache` | `REVIEW` | Large messenger/social saved media folders (`WeiXin`, `MicroMsg`, `QQ`, `Telegram`, `Screenshots` $\ge 50\text{ MB}$). |
+| `mobile_installers` | `REVIEW` | Mobile installer packages (`.apk`, `.xapk`, `.apks`, `.exe`, `.msi` $\ge 10\text{ MB}$) — never blindly auto-deleted. |
 | `already_extracted_archive` | `REVIEW` | Archive (`.zip`, `.7z`, `.rar`, `.tar.gz`, `.tgz`) $\ge 50\text{ MB}$ whose base stem matches an existing sibling directory in the same parent folder. |
 | `duplicate_copy_folder` | `REVIEW` | Directories containing copy suffixes (`- Copy`, `- 副本`, `old_backup`) $\ge 50\text{ MB}$. |
 | `dev_artifacts` | `REVIEW` | Rebuildable build/dependency trees (`node_modules`, `.venv`, `venv`, `__pycache__`, `target`) $\ge 50\text{ MB}$. |
@@ -251,7 +278,8 @@ The `analyze` and `report` commands evaluate the scanned `FsNode` hierarchy agai
 | `package_manager_caches` | `REVIEW` | Build tool, package manager, and ML model caches (`.gradle`, `.m2`, `go-build`, `huggingface` $\ge 50\text{ MB}$). |
 | `ide_system_caches` | `REVIEW` | IDE workspace and symbol indexing caches (`.vs`, `.idea`, `workspaceStorage` $\ge 50\text{ MB}$). |
 | `bloated_git_pack` | `REVIEW` | Bloated Git object pack storage (`.git/objects/pack` $\ge 200\text{ MB}$); reclaimable via `git gc --prune=now`. |
-| `stale_large_files` | `REVIEW` | Individual files $\ge 250\text{ MB}$ with last-write timestamps older than 180 days. |
+| `stale_large_files` | `REVIEW` | Individual files $\ge 250\text{ MB}$ (PC) / $\ge 50\text{ MB}$ (Mobile, outside protected folders) unmodified for $> 180$ days. |
+| `protected_personal_data` | `PROTECTED` | Vital personal data guardrails (`DCIM\Camera`, `CallRecord`/`Recordings`, `Documents`, device backups) — excluded from cleanup and emitted in `"protectedPaths"`. |
 
 ---
 
@@ -267,6 +295,8 @@ Passing `-j` / `--json` to any command emits deterministic, strictly escaped UTF
   "safeReclaimableFormatted": "32.0 GB",
   "reviewReclaimableBytes": 103079215104,
   "reviewReclaimableFormatted": "96.0 GB",
+  "protectedPersonalBytes": 0,
+  "protectedPersonalFormatted": "0 B",
   "candidates": [
     {
       "tier": "SAFE",
@@ -280,9 +310,12 @@ Passing `-j` / `--json` to any command emits deterministic, strictly escaped UTF
       "fileUri": "file:///D:/Cache/pip/http-v2"
     }
   ],
+  "protectedPaths": [],
   "telemetry": {
-    "version": "1.1.3",
-    "elapsedMs": 78.10,
+    "version": "1.2.0",
+    "scanMode": "win32-nt",
+    "isAdmin": false,
+    "elapsedMs": 62.90,
     "filesCount": 100000,
     "dirsCount": 1101,
     "altStreamsCount": 0,
@@ -302,7 +335,7 @@ For AI Agent integration instructions, see [`SKILL.md`](SKILL.md) and [`CHANGELO
 
 ## Building from Source
 
-AllocSight requires a C++17 compiler targeting Windows x64 (`MinGW-w64 GCC/Clang` or `MSVC`) and links exclusively against standard Windows OS libraries (`kernel32`, `advapi32`, `ole32`, `oleaut32`, `uuid`).
+AllocSight requires a C++17 compiler targeting Windows x64 (`MinGW-w64 GCC/Clang` or `MSVC`) and links exclusively against standard Windows OS libraries (`kernel32`, `advapi32`, `shell32`, `ole32`, `oleaut32`, `portabledeviceguids`, `uuid`).
 
 ### Option 1: PowerShell Build Script (MinGW-w64)
 
@@ -313,7 +346,7 @@ AllocSight requires a C++17 compiler targeting Windows x64 (`MinGW-w64 GCC/Clang
 Or compile directly in a single invocation:
 
 ```powershell
-g++ -O3 -s -std=c++17 -municode -static src/allocsight.cpp -lole32 -loleaut32 -luuid -o allocsight.exe
+g++ -O3 -s -std=c++17 -municode -static src/allocsight.cpp -lole32 -loleaut32 -lportabledeviceguids -luuid -ladvapi32 -lshell32 -o allocsight.exe
 ```
 
 ### Option 2: CMake (MSVC or MinGW-w64)
