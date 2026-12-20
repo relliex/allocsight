@@ -10,6 +10,9 @@
 #endif
 #include <windows.h>
 #include <shellapi.h>
+#include <sddl.h>
+#include <fcntl.h>
+#include <io.h>
 #include <propidl.h>
 #include <portabledevice.h>
 #include <portabledeviceapi.h>
@@ -86,7 +89,7 @@ static bool relayTempFileToStream(const std::wstring& path, FILE* dst) {
 }
 
 // Launch an elevated child via official Windows UAC prompt (ShellExecuteExW "runas") and relay
-// its stdout, stderr, and exit code seamlessly back to the calling terminal / AI agent.
+// its stderr live over a Win32 Named Pipe (streaming real-time progress ticker) plus stdout & exit code.
 static int runSelfElevatedWithUac(
     const std::vector<std::wstring>& origArgs,
     bool jsonMode,
@@ -119,19 +122,57 @@ static int runSelfElevatedWithUac(
     DWORD cwdLen = GetCurrentDirectoryW(32768, cwdBuf);
     std::wstring callerCwd = (cwdLen > 0 && cwdLen < 32768) ? std::wstring(cwdBuf, cwdLen) : L"";
 
-    std::wstring prefix = std::wstring(tmpDir) + L"allocsight_uac_" +
-                          std::to_wstring(GetCurrentProcessId()) + L"_" +
-                          std::to_wstring(GetTickCount64());
+    std::wstring tag = std::to_wstring(GetCurrentProcessId()) + L"_" + std::to_wstring(GetTickCount64());
+    std::wstring prefix = std::wstring(tmpDir) + L"allocsight_uac_" + tag;
     std::wstring outFile = prefix + L"_out.tmp";
     std::wstring errFile = prefix + L"_err.tmp";
 
-    // Pre-create temp relay files so paths are guaranteed valid and writable
+    // Pre-create stdout temp relay file (keeps stdout JSON/Markdown pure with zero interleaving)
     HANDLE hOutTmp = CreateFileW(outFile.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
                                  nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_TEMPORARY, nullptr);
-    HANDLE hErrTmp = CreateFileW(errFile.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                                 nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_TEMPORARY, nullptr);
     if (hOutTmp != INVALID_HANDLE_VALUE) CloseHandle(hOutTmp);
-    if (hErrTmp != INVALID_HANDLE_VALUE) CloseHandle(hErrTmp);
+
+    // Create Win32 Named Pipe for real-time live stderr progress streaming from the elevated child
+    std::wstring pipeName = L"\\\\.\\pipe\\allocsight_uac_err_" + tag;
+    PSECURITY_DESCRIPTOR pSd = nullptr;
+    SECURITY_ATTRIBUTES pipeSa{};
+    pipeSa.nLength = sizeof(pipeSa);
+    pipeSa.bInheritHandle = FALSE;
+    if (ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            L"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)", SDDL_REVISION_1, &pSd, nullptr)) {
+        pipeSa.lpSecurityDescriptor = pSd;
+    }
+
+    HANDLE hErrPipe = CreateNamedPipeW(
+        pipeName.c_str(),
+        PIPE_ACCESS_INBOUND | FILE_FLAG_OVERLAPPED,
+        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+        1,
+        0,
+        65536,
+        0,
+        pSd ? &pipeSa : nullptr
+    );
+    if (pSd) {
+        LocalFree(pSd);
+        pSd = nullptr;
+    }
+
+    bool usingLivePipe = (hErrPipe != INVALID_HANDLE_VALUE);
+    if (!usingLivePipe) {
+        HANDLE hErrTmp = CreateFileW(errFile.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                     nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_TEMPORARY, nullptr);
+        if (hErrTmp != INVALID_HANDLE_VALUE) CloseHandle(hErrTmp);
+    }
+
+    bool parentErrIsTty = (!jsonMode && !quietMode && _isatty(_fileno(stderr)) != 0);
+    if (usingLivePipe && parentErrIsTty) {
+        HANDLE hErrCon = GetStdHandle(STD_ERROR_HANDLE);
+        DWORD mode = 0;
+        if (GetConsoleMode(hErrCon, &mode)) {
+            SetConsoleMode(hErrCon, mode | 0x0004 /* ENABLE_VIRTUAL_TERMINAL_PROCESSING */);
+        }
+    }
 
     struct TempCleanup {
         std::wstring a, b;
@@ -139,11 +180,99 @@ static int runSelfElevatedWithUac(
             if (!a.empty()) DeleteFileW(a.c_str());
             if (!b.empty()) DeleteFileW(b.c_str());
         }
-    } cleanup{outFile, errFile};
+    } cleanup{outFile, usingLivePipe ? std::wstring{} : errFile};
+
+    HANDLE hPipeStopEvent = usingLivePipe ? CreateEventW(nullptr, TRUE, FALSE, nullptr) : nullptr;
+    HANDLE hPipeDoneEvent = usingLivePipe ? CreateEventW(nullptr, TRUE, FALSE, nullptr) : nullptr;
+    std::atomic<bool> pipeConnected{false};
+    std::thread pipeReader;
+
+    if (usingLivePipe) {
+        pipeReader = std::thread([hErrPipe, hPipeStopEvent, hPipeDoneEvent, &pipeConnected]() {
+            HANDLE hIoEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+            if (!hIoEvent) {
+                if (hPipeDoneEvent) SetEvent(hPipeDoneEvent);
+                return;
+            }
+            OVERLAPPED ov{};
+            ov.hEvent = hIoEvent;
+            bool connected = false;
+            BOOL cOk = ConnectNamedPipe(hErrPipe, &ov);
+            if (cOk) {
+                connected = true;
+            } else {
+                DWORD err = GetLastError();
+                if (err == ERROR_PIPE_CONNECTED) {
+                    connected = true;
+                } else if (err == ERROR_IO_PENDING) {
+                    HANDLE waits[2] = { hIoEvent, hPipeStopEvent };
+                    DWORD wr = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
+                    if (wr == WAIT_OBJECT_0) {
+                        DWORD dummy = 0;
+                        connected = (GetOverlappedResult(hErrPipe, &ov, &dummy, FALSE) != 0);
+                    } else {
+                        CancelIoEx(hErrPipe, &ov);
+                    }
+                }
+            }
+
+            if (connected) {
+                pipeConnected.store(true, std::memory_order_release);
+                char buf[4096];
+                while (true) {
+                    ResetEvent(hIoEvent);
+                    OVERLAPPED rov{};
+                    rov.hEvent = hIoEvent;
+                    DWORD got = 0;
+                    BOOL rOk = ReadFile(hErrPipe, buf, sizeof(buf), &got, &rov);
+                    if (!rOk) {
+                        DWORD rErr = GetLastError();
+                        if (rErr == ERROR_IO_PENDING) {
+                            HANDLE waits[2] = { hIoEvent, hPipeStopEvent };
+                            DWORD wr = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
+                            if (wr == WAIT_OBJECT_0) {
+                                if (!GetOverlappedResult(hErrPipe, &rov, &got, FALSE)) {
+                                    break;
+                                }
+                            } else {
+                                CancelIoEx(hErrPipe, &rov);
+                                break;
+                            }
+                        } else {
+                            break; // ERROR_BROKEN_PIPE or EOF
+                        }
+                    }
+                    if (got == 0) break;
+                    std::fwrite(buf, 1, static_cast<size_t>(got), stderr);
+                    std::fflush(stderr);
+                }
+                DisconnectNamedPipe(hErrPipe);
+            }
+
+            CloseHandle(hIoEvent);
+            if (hPipeDoneEvent) SetEvent(hPipeDoneEvent);
+        });
+    }
+
+    auto shutdownPipe = [&](bool childExitedCleanly) {
+        if (!usingLivePipe) return;
+        if (childExitedCleanly && pipeConnected.load(std::memory_order_acquire) && hPipeDoneEvent) {
+            // Allow reader thread to naturally drain final bytes until ERROR_BROKEN_PIPE
+            WaitForSingleObject(hPipeDoneEvent, 1500);
+        }
+        if (hPipeStopEvent) SetEvent(hPipeStopEvent);
+        if (pipeReader.joinable()) pipeReader.join();
+        if (hErrPipe != INVALID_HANDLE_VALUE) CloseHandle(hErrPipe);
+        if (hPipeStopEvent) CloseHandle(hPipeStopEvent);
+        if (hPipeDoneEvent) CloseHandle(hPipeDoneEvent);
+    };
 
     std::wstring params;
     params += L"--internal-uac-out " + quoteWin32Arg(outFile);
-    params += L" --internal-uac-err " + quoteWin32Arg(errFile);
+    params += L" --internal-uac-err " + quoteWin32Arg(usingLivePipe ? pipeName : errFile);
+    if (usingLivePipe && parentErrIsTty) {
+        params += L" --internal-uac-tty";
+    }
     if (!callerCwd.empty()) {
         params += L" --internal-uac-cwd " + quoteWin32Arg(callerCwd);
     }
@@ -169,6 +298,7 @@ static int runSelfElevatedWithUac(
 
     if (!ShellExecuteExW(&sei) || !sei.hProcess) {
         DWORD err = GetLastError();
+        shutdownPipe(false);
         bool cancelled = (err == ERROR_CANCELLED);
         std::string msg = cancelled
             ? "Windows UAC elevation prompt was declined by the user. Re-run with '--non-admin' for standard scanning."
@@ -198,7 +328,11 @@ static int runSelfElevatedWithUac(
     GetExitCodeProcess(sei.hProcess, &exitCode);
     CloseHandle(sei.hProcess);
 
-    relayTempFileToStream(errFile, stderr);
+    if (usingLivePipe) {
+        shutdownPipe(true);
+    } else {
+        relayTempFileToStream(errFile, stderr);
+    }
     relayTempFileToStream(outFile, stdout);
     return static_cast<int>(exitCode);
 }
@@ -245,13 +379,14 @@ static bool parseSizeOption(const std::string& raw, int64_t& outBytes) {
 
 static bool isKnownCommand(const std::string& s) {
     return s == "drives" || s == "tree" || s == "top" ||
-           s == "categories" || s == "analyze" || s == "report" || s == "scan";
+           s == "categories" || s == "analyze" || s == "report" ||
+           s == "audit" || s == "dump" || s == "scan";
 }
 
 static void printBannerHelp() {
     std::cout <<
 R"(================================================================================
- AllocSight v1.2.0 - High-Concurrency Disk Allocation & AI Space Cleanup CLI
+ AllocSight v1.2.1 - High-Concurrency Disk Allocation & AI Space Cleanup CLI
  License: MIT (Zero-Dependency Native Win32 C++17 Implementation)
 ================================================================================
 
@@ -260,7 +395,9 @@ USAGE:
   allocsight tree       <path> [options]    Hierarchical cluster-allocation tree
   allocsight top        <path> [options]    Top-N largest files & directories
   allocsight categories <path> [options]    Breakdown by AI/dev categories & exts
-  allocsight analyze    <path> [options]    Smart cleanup & redundancy diagnostic
+  allocsight analyze    <path> [options]    Full untruncated cleanup, OS-managed & unclassified diagnostic
+  allocsight audit      <path> [options]    Single-pass full AI briefing (tree+cats+heavy+analyze+aiGuidance)
+  allocsight dump       <path> [options]    Stream 100% of every file & dir as NDJSON/JSONL (zero truncation)
   allocsight report     <path> [options]    Generate clickable Markdown report
 
 DUAL ENTRY MODES (PC & MOBILE):
@@ -274,9 +411,9 @@ DUAL ENTRY MODES (PC & MOBILE):
 
 OPTIONS:
   -f, --filter "<expr>"    Filter expression (e.g. "*.whl;>100mb;dir:node_modules")
-  -d, --depth <N>          Max directory tree depth to display (default: 2, -1=unlimited)
+  -d, --depth <N>          Max directory tree depth to display (default: 2 PC / 4 mobile, -1=unlimited)
       --scan-depth <N>     Limit directory traversal depth during scan (default: unlimited)
-  -n, --top <N>            Max items per level or list (default: 20)
+  -n, --top <N>            Limit items per level/list (default: 0 = unlimited for AI; 100 for plain 'top')
   -m, --min-size <size>    Minimum allocated size to display (e.g. 50mb, 1gb)
   -t, --threads <N>        Worker threads for parallel Win32/MFT scan (default: auto)
   -o, --output <file>      Write output (e.g. Markdown report or JSON) to file
@@ -285,6 +422,8 @@ OPTIONS:
       --ads                Inspect NTFS Alternate Data Streams (FindFirstStreamW / MFT $DATA)
       --hardlinks          Deduplicate NTFS hard links (0-CreateFileW FileId / MFT links)
       --logical            Rank/display by logical size instead of cluster size
+      --no-cache           Bypass 180s ADB/MTP snapshot cache and force live device rescan
+      --direct-io          Use FILE_FLAG_NO_BUFFERING for Admin $MFT reads (avoids OS page cache pollution)
       --unlocaldisk        Enable scanning portable devices (ADB Mode or No-ADB MTP Mode)
   -j, --json               Emit structured JSON (with telemetry & file:/// URIs) for AI agents
   -q, --quiet              Suppress stderr scan telemetry summary
@@ -312,6 +451,7 @@ int wmain(int argc, wchar_t* argv[]) {
     std::vector<std::wstring> args;
     std::wstring uacOutFile, uacErrFile, uacCwd;
     bool isUacChild = false;
+    bool uacForceTty = false;
 
     // Strip internal UAC relay arguments first and restore caller CWD + stdout/stderr capture
     for (int i = 1; i < argc; ++i) {
@@ -324,6 +464,9 @@ int wmain(int argc, wchar_t* argv[]) {
             isUacChild = true;
         } else if (w == L"--internal-uac-cwd" && i + 1 < argc) {
             uacCwd = argv[++i];
+            isUacChild = true;
+        } else if (w == L"--internal-uac-tty") {
+            uacForceTty = true;
             isUacChild = true;
         } else {
             args.push_back(std::move(w));
@@ -339,8 +482,30 @@ int wmain(int argc, wchar_t* argv[]) {
             _wfreopen_s(&f, uacOutFile.c_str(), L"wb", stdout);
         }
         if (!uacErrFile.empty()) {
-            FILE* f = nullptr;
-            _wfreopen_s(&f, uacErrFile.c_str(), L"wb", stderr);
+            bool isPipe = (uacErrFile.rfind(L"\\\\.\\pipe\\", 0) == 0);
+            HANDLE hErr = CreateFileW(
+                uacErrFile.c_str(),
+                GENERIC_WRITE,
+                isPipe ? 0 : (FILE_SHARE_READ | FILE_SHARE_WRITE),
+                nullptr,
+                isPipe ? OPEN_EXISTING : CREATE_ALWAYS,
+                FILE_ATTRIBUTE_NORMAL,
+                nullptr
+            );
+            if (hErr != INVALID_HANDLE_VALUE) {
+                int fd = _open_osfhandle(reinterpret_cast<intptr_t>(hErr), _O_WRONLY | _O_BINARY);
+                if (fd != -1) {
+                    _dup2(fd, _fileno(stderr));
+                    _close(fd);
+                    SetStdHandle(STD_ERROR_HANDLE, reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(stderr))));
+                    std::setvbuf(stderr, nullptr, _IONBF, 0);
+                } else {
+                    CloseHandle(hErr);
+                }
+            } else {
+                FILE* f = nullptr;
+                _wfreopen_s(&f, uacErrFile.c_str(), L"wb", stderr);
+            }
         }
     }
 
@@ -350,6 +515,7 @@ int wmain(int argc, wchar_t* argv[]) {
     }
 
     ScanConfig scanCfg{};
+    scanCfg.forceInteractiveProgress = uacForceTty;
     RenderOptions renderOpts{};
     std::string filterExpr;
     std::wstring outputPath;
@@ -357,6 +523,9 @@ int wmain(int argc, wchar_t* argv[]) {
     bool unlocalDisk = false;
     bool endOfFlags = false;
     bool allowUacElevate = true;
+    bool depthExplicitlySet = false;
+    bool topLimitExplicitlySet = false;
+    bool minBytesExplicitlySet = false;
     PcEntryMode pcMode = PcEntryMode::Auto;
     MobileEntryMode mobileMode = MobileEntryMode::Auto;
 
@@ -383,10 +552,10 @@ int wmain(int argc, wchar_t* argv[]) {
     }
     if (firstArg == "version" || firstArg == "-v" || firstArg == "--version") {
         if (renderOpts.jsonOutput) {
-            std::cout << "{\"name\": \"AllocSight\", \"version\": \"1.2.0\", \"license\": \"MIT\", \"isAdmin\": "
+            std::cout << "{\"name\": \"AllocSight\", \"version\": \"1.2.1\", \"license\": \"MIT\", \"isAdmin\": "
                       << (isProcessElevated() ? "true" : "false") << "}\n";
         } else {
-            std::cout << "AllocSight v1.2.0 (MIT License)\n";
+            std::cout << "AllocSight v1.2.1 (MIT License)\n";
         }
         return 0;
     }
@@ -423,10 +592,10 @@ int wmain(int argc, wchar_t* argv[]) {
         }
         if (!endOfFlags && (a == "-v" || a == "--version")) {
             if (renderOpts.jsonOutput) {
-                std::cout << "{\"name\": \"AllocSight\", \"version\": \"1.2.0\", \"license\": \"MIT\", \"isAdmin\": "
+                std::cout << "{\"name\": \"AllocSight\", \"version\": \"1.2.1\", \"license\": \"MIT\", \"isAdmin\": "
                           << (isProcessElevated() ? "true" : "false") << "}\n";
             } else {
-                std::cout << "AllocSight v1.2.0 (MIT License)\n";
+                std::cout << "AllocSight v1.2.1 (MIT License)\n";
             }
             return 0;
         }
@@ -441,6 +610,7 @@ int wmain(int argc, wchar_t* argv[]) {
                 return 1;
             }
             renderOpts.maxDepth = static_cast<int>(val);
+            depthExplicitlySet = true;
         } else if (!endOfFlags && a == "--scan-depth") {
             if (!requireValue(idx, a)) return 1;
             int64_t val = 0;
@@ -457,6 +627,7 @@ int wmain(int argc, wchar_t* argv[]) {
                 return 1;
             }
             renderOpts.topLimit = static_cast<int>(val);
+            topLimitExplicitlySet = true;
         } else if (!endOfFlags && (a == "-m" || a == "--min-size")) {
             if (!requireValue(idx, a)) return 1;
             int64_t bytes = 0;
@@ -465,6 +636,7 @@ int wmain(int argc, wchar_t* argv[]) {
                 return 1;
             }
             renderOpts.minBytes = bytes;
+            minBytesExplicitlySet = true;
         } else if (!endOfFlags && (a == "-t" || a == "--threads")) {
             if (!requireValue(idx, a)) return 1;
             int64_t val = 0;
@@ -522,6 +694,10 @@ int wmain(int argc, wchar_t* argv[]) {
             scanCfg.detectHardLinks = true;
         } else if (!endOfFlags && a == "--logical") {
             renderOpts.useLogical = true;
+        } else if (!endOfFlags && a == "--no-cache") {
+            scanCfg.noCache = true;
+        } else if (!endOfFlags && (a == "--direct-io" || a == "--no-buffer")) {
+            scanCfg.directIoMft = true;
         } else if (!endOfFlags && (a == "--unlocaldisk" || a == "--unlocal")) {
             unlocalDisk = true;
         } else if (!endOfFlags && (a == "-j" || a == "--json")) {
@@ -677,8 +853,24 @@ int wmain(int argc, wchar_t* argv[]) {
     if (renderOpts.jsonOutput) {
         scanCfg.quietMode = true;
     }
+    // Default to ZERO truncation (topLimit = 0) across AI-facing commands (analyze, audit, dump, categories,
+    // report, tree, and top with -m). Only plain `top` without -n or -m defaults to 100 so raw terminal output stays readable.
+    if (!topLimitExplicitlySet && cmd == "top" && !minBytesExplicitlySet) {
+        renderOpts.topLimit = 100;
+    }
+
+    // Mobile trees include virtual buckets (Android -> [Public User Storage] -> Android -> data -> <pkg>),
+    // so raise default display depth from 2 -> 4 unless the user explicitly passed -d/--depth.
+    // Single-pass `audit` also defaults to depth 3 on PC / 4 on Mobile for comprehensive AI visibility.
+    if (!depthExplicitlySet) {
+        if ((cmd == "tree" || cmd == "audit") && (isAdb || isWpd)) {
+            renderOpts.maxDepth = 4;
+        } else if (cmd == "audit") {
+            renderOpts.maxDepth = 3;
+        }
+    }
     // Skip expensive per-object modified timestamp queries on MTP when the command & filter don't use dates
-    scanCfg.needModifiedTime = (cmd == "top" || cmd == "analyze" || cmd == "report" || !filterExpr.empty());
+    scanCfg.needModifiedTime = (cmd == "top" || cmd == "analyze" || cmd == "report" || cmd == "audit" || cmd == "dump" || !filterExpr.empty());
 
     const bool elevated = isProcessElevated();
     if (!isAdb && !isWpd && (pcMode == PcEntryMode::Admin || pcMode == PcEntryMode::Mft) && !elevated) {
@@ -770,17 +962,45 @@ int wmain(int argc, wchar_t* argv[]) {
     summary.hardLinksBytesSaved = telemetry.hardLinksBytesSaved.load(std::memory_order_relaxed);
     summary.accessErrors        = telemetry.accessErrors.load(std::memory_order_relaxed);
     summary.threadsUsed         = telemetry.threadsUsed;
-    summary.backupPrivilege     = telemetry.backupPrivilegeEnabled;
-    summary.wasCancelled        = telemetry.wasCancelled.load(std::memory_order_relaxed);
+    summary.backupPrivilege          = telemetry.backupPrivilegeEnabled;
+    summary.wasCancelled             = telemetry.wasCancelled.load(std::memory_order_relaxed);
+    summary.diskstatsCacheAgeSec     = telemetry.diskstatsCacheAgeSec;
+    summary.diskstatsStale           = telemetry.diskstatsStale;
+    summary.diskstatsExceedsLiveDf   = telemetry.diskstatsExceedsLiveDf;
+    summary.diskstatsOverflowBytes   = telemetry.diskstatsOverflowBytes;
+    summary.crossPartitionDedupBytes = telemetry.crossPartitionDedupBytes;
+    summary.fromSnapshotCache        = telemetry.fromSnapshotCache;
+    summary.snapshotCacheAgeSec      = telemetry.snapshotCacheAgeSec;
+    summary.reparsePointsSkipped          = telemetry.reparsePointsSkipped.load(std::memory_order_relaxed);
+    summary.cloudPlaceholdersCount        = telemetry.cloudPlaceholdersCount.load(std::memory_order_relaxed);
+    summary.cloudPlaceholdersLogicalBytes = telemetry.cloudPlaceholdersLogicalBytes.load(std::memory_order_relaxed);
+    summary.ntfsMetadataBytes             = telemetry.ntfsMetadataBytes;
+    {
+        std::lock_guard<std::mutex> lk(telemetry.sampleMtx);
+        summary.inaccessiblePaths = telemetry.inaccessiblePaths;
+        summary.reparsePoints     = telemetry.reparsePoints;
+    }
 
     if (!renderOpts.jsonOutput && !scanCfg.quietMode) {
         if (isAdb) {
-            std::cerr << "[AllocSight scanned Android (Mode=adb) in " << std::fixed << std::setprecision(2) << secs << "s | "
+            std::cerr << "[AllocSight scanned Android (Mode=adb"
+                      << (summary.fromSnapshotCache ? ", cached" : "") << ") in "
+                      << std::fixed << std::setprecision(2) << secs << "s | "
                       << summary.dirsCount << " dirs/apps, "
                       << summary.filesCount << " storage items | "
-                      << "Data=" << humanBytes(telemetry.logicalTotal.load()) << "]\n";
+                      << "Data=" << humanBytes(telemetry.logicalTotal.load());
+            if (summary.crossPartitionDedupBytes > 0) {
+                std::cerr << " | Dedup=" << humanBytes(summary.crossPartitionDedupBytes);
+            }
+            std::cerr << "]\n";
+            std::string dsWarn = ReportEngine::buildDiskstatsStaleWarning(&summary);
+            if (!dsWarn.empty()) {
+                std::cerr << "[WARNING] " << dsWarn << "\n";
+            }
         } else if (isWpd) {
-            std::cerr << "[AllocSight scanned portable device (Mode=wpd-mtp, No-ADB) in " << std::fixed << std::setprecision(2) << secs << "s | "
+            std::cerr << "[AllocSight scanned portable device (Mode=wpd-mtp, No-ADB"
+                      << (summary.fromSnapshotCache ? ", cached" : "") << ") in "
+                      << std::fixed << std::setprecision(2) << secs << "s | "
                       << summary.dirsCount << " dirs, "
                       << summary.filesCount << " files | "
                       << "Data=" << humanBytes(telemetry.logicalTotal.load()) << "]\n";
@@ -832,6 +1052,11 @@ int wmain(int argc, wchar_t* argv[]) {
         ReportEngine::renderCategories(root.get(), *qf, renderOpts, *outStream, &summary);
     } else if (cmd == "analyze") {
         ReportEngine::renderAnalyze(root.get(), renderOpts, *outStream, &summary);
+    } else if (cmd == "audit") {
+        if (!qf) qf = std::make_unique<QueryFilter>();
+        ReportEngine::renderAudit(root.get(), *qf, renderOpts, volInfo, *outStream, &summary);
+    } else if (cmd == "dump") {
+        ReportEngine::renderDump(root.get(), renderOpts, volInfo, *outStream, &summary);
     } else if (cmd == "report") {
         ReportEngine::renderMarkdownReport(root.get(), renderOpts, *outStream, &summary);
         if (!outputPath.empty() && !scanCfg.quietMode) {

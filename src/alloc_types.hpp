@@ -41,27 +41,41 @@ enum class EntryKind : uint8_t {
 };
 
 enum class NodeDiagTag : uint8_t {
-    None             = 0,
-    AndroidAppCache  = 1,
-    AndroidAppData   = 2,
-    AndroidLeftover  = 3,
-    AndroidOrphanApp = 4,
-    AndroidOrphanObb = 5
+    None              = 0,
+    AndroidAppCache   = 1,
+    AndroidAppData    = 2,
+    AndroidLeftover   = 3,
+    AndroidOrphanApp  = 4,
+    AndroidOrphanObb  = 5,
+    AndroidDormantApp = 6
 };
 
 struct ScanSummary {
-    std::string scanMode         = "win32-nt";
-    bool     isAdmin             = false;
-    double   elapsedMs           = 0.0;
-    uint64_t filesCount          = 0;
-    uint64_t dirsCount           = 0;
-    uint64_t altStreamsCount     = 0;
-    uint64_t hardLinksDeduped    = 0;
-    int64_t  hardLinksBytesSaved = 0;
-    uint64_t accessErrors        = 0;
-    int      threadsUsed         = 1;
-    bool     backupPrivilege     = false;
-    bool     wasCancelled        = false;
+    std::string scanMode             = "win32-nt";
+    bool     isAdmin                 = false;
+    double   elapsedMs               = 0.0;
+    uint64_t filesCount              = 0;
+    uint64_t dirsCount               = 0;
+    uint64_t altStreamsCount         = 0;
+    uint64_t hardLinksDeduped        = 0;
+    int64_t  hardLinksBytesSaved     = 0;
+    uint64_t accessErrors            = 0;
+    int      threadsUsed             = 1;
+    bool     backupPrivilege         = false;
+    bool     wasCancelled            = false;
+    int64_t  diskstatsCacheAgeSec    = -1;    // -1 = unknown; >= 0 = age of Android diskstats_cache.json
+    bool     diskstatsStale          = false; // true when diskstatsCacheAgeSec > 3600s or totals exceed live df
+    bool     diskstatsExceedsLiveDf  = false; // true when dumpsys accounted bytes significantly exceed live df used bytes
+    int64_t  diskstatsOverflowBytes  = 0;     // accounted - liveDfUsed when diskstatsExceedsLiveDf is true
+    int64_t  crossPartitionDedupBytes = 0;    // Bytes deducted from /data apps already counted in /sdcard/Android/*
+    bool     fromSnapshotCache       = false; // true when ADB/MTP reused fresh <=180s local snapshot cache
+    int64_t  snapshotCacheAgeSec     = -1;
+    uint64_t reparsePointsSkipped         = 0; // Symlinks / junctions skipped to prevent loops & double-counting
+    uint64_t cloudPlaceholdersCount       = 0; // Cloud-only unpinned stubs (OneDrive/iCloud, 0 local clusters)
+    int64_t  cloudPlaceholdersLogicalBytes = 0;
+    int64_t  ntfsMetadataBytes            = 0; // NTFS $MFT / $LogFile / $Bitmap metafiles (FRN < 24)
+    std::vector<std::string> inaccessiblePaths; // Complete list of locked/unreadable directories
+    std::vector<std::string> reparsePoints;     // Complete list of skipped symlinks/junctions
 };
 
 inline std::string wideToUtf8(std::wstring_view wstr) {
@@ -672,9 +686,11 @@ public:
 
 struct FsNode {
     EntryKind kind = EntryKind::Directory;
-    bool isAltStream       = false;
-    bool isHardLink        = false;
     NodeDiagTag diagTag    = NodeDiagTag::None;
+    uint8_t isAltStream          : 1;
+    uint8_t isHardLink           : 1;
+    uint8_t hasHardLinkInSubtree : 1; // Set bottom-up if any descendant is a deduplicated hard link
+    uint8_t reservedFlags        : 5;
     uint32_t winAttrs      = 0;
     std::wstring_view name;
     int64_t logicalBytes   = 0;
@@ -688,6 +704,9 @@ struct FsNode {
 
     int64_t volumeTotalBytes = 0;
     int64_t volumeFreeBytes  = 0;
+
+    FsNode() noexcept
+        : isAltStream(0), isHardLink(0), hasHardLinkInSubtree(0), reservedFlags(0) {}
 
     bool isVolume() const { return kind == EntryKind::Volume; }
     bool isDirectory() const { return kind == EntryKind::Directory; }
@@ -731,15 +750,20 @@ struct FsNode {
         if (isContainer()) {
             int64_t logTotal = 0;
             int64_t allocTotal = 0;
+            bool hlSub = false;
             for (auto& c : children) {
                 c->aggregateBottomUp();
                 logTotal   += c->logicalBytes;
                 if (!c->isHardLink) {
                     allocTotal += c->allocatedBytes;
                 }
+                if (c->isHardLink || c->hasHardLinkInSubtree) {
+                    hlSub = true;
+                }
             }
             logicalBytes   = logTotal;
             allocatedBytes = allocTotal;
+            hasHardLinkInSubtree = hlSub ? 1 : 0;
         }
     }
 
@@ -798,25 +822,33 @@ struct FsNode {
                     for (auto& c : children) {
                         if (c->isContainer()) {
                             int64_t lSum = 0, aSum = 0;
+                            bool hlSub = false;
                             for (auto& gc : c->children) {
                                 lSum += gc->logicalBytes;
                                 if (!gc->isHardLink) aSum += gc->allocatedBytes;
+                                if (gc->isHardLink || gc->hasHardLinkInSubtree) hlSub = true;
                             }
                             c->logicalBytes = lSum;
                             c->allocatedBytes = aSum;
+                            c->hasHardLinkInSubtree = hlSub ? 1 : 0;
                         }
                     }
                 }
                 int64_t logTotal = 0;
                 int64_t allocTotal = 0;
+                bool rootHlSub = false;
                 for (auto& c : children) {
                     logTotal += c->logicalBytes;
                     if (!c->isHardLink) {
                         allocTotal += c->allocatedBytes;
                     }
+                    if (c->isHardLink || c->hasHardLinkInSubtree) {
+                        rootHlSub = true;
+                    }
                 }
                 logicalBytes = logTotal;
                 allocatedBytes = allocTotal;
+                hasHardLinkInSubtree = rootHlSub ? 1 : 0;
                 return;
             }
         }
@@ -836,6 +868,7 @@ struct FsNode {
 };
 
 static_assert(std::is_trivially_destructible_v<FsNode>, "FsNode must remain trivially destructible for NodeArena");
+static_assert(sizeof(FsNode) <= 104, "FsNode must remain compact (<= 104 bytes) for multi-million-file scans");
 
 struct FsNodeDeleter {
     mutable std::unique_ptr<NodeArena> arena;

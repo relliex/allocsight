@@ -158,36 +158,40 @@ allocsight <command> [path] [options]
 | 子命令 | 功能描述 |
 | :--- | :--- |
 | `drives` | 列出本机所有已挂载逻辑卷的文件系统类型、簇大小、总容量、已分配空间与使用率。 |
-| `tree <path>` | 按物理磁盘簇占用从大到小输出多级目录比例树视图。 |
-| `top <path>` | 跨子树全局排序并列出占用最大的 Top-N 文件或目录。 |
-| `categories <path>` | 按 AI/开发者文件分类（模型权重、压缩包、虚拟磁盘、数据库等）及扩展名汇总占用。 |
-| `analyze <path>` | 运行启发式空间清理诊断引擎（区分 `[SAFE]` 与 `[REVIEW]`），支持终端或 JSON 输出。 |
-| `report <path>` | 生成包含可点击 `file:///` 路径链接的结构化 Markdown 磁盘清理报告。 |
+| `audit <path>` | **AI 首选单次全景入口**：一次扫盘全量输出 `volume`、`tree`（含文件/目录数与最新修改日期）、全部类别/扩展名、重型文件/目录、3 级清理诊断、`osManagedPaths`、`topUnclassifiedDirs`、内置 `aiGuidance` 风险提示与完整 `telemetry`。 |
+| `dump <path>` | 以流式 NDJSON/JSONL 零截断导出整棵树 100% 的每一个目录和文件（O(1) 内存），供 AI 脚本全盘分析。 |
+| `tree <path>` | 按物理磁盘簇占用从大到小输出多级目录比例树视图（默认 PC `-d 2` / 手机 `-d 4`，同级零截断）。 |
+| `top <path>` | 跨子树全局排序并列出占用最大的文件或目录（指定 `-m` 或 `-n 0` 时全量输出不截断）。 |
+| `categories <path>` | 按 AI/开发者文件分类与全部扩展名全量汇总占用。 |
+| `analyze <path>` | 执行全量无截断的 3 级清理诊断，同步输出 `osManagedPaths`、`topUnclassifiedDirs` 与内置 `aiGuidance`。 |
+| `report <path>` | 生成包含可点击 `file:///` 路径链接与 AI 安全提示的结构化 Markdown 磁盘清理报告。 |
 
 ### 参数选项
 
 | 选项标志 | 参数值 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- |
 | `-f`, `--filter` | `<expr>` | *(无)* | 在聚合与渲染前应用分号分隔的过滤条件表达式。 |
-| `-d`, `--depth` | `<int>` | `2` | `tree` 模式下展开**显示**的最大目录层级深度（`-1` 为不限制），不再截断物理扫描范围。 |
+| `-d`, `--depth` | `<int>` | `2` PC / `4` 手机（`audit` PC 为 `3`） | 展开**显示**的最大目录层级深度（`-1` 为不限制），不截断物理扫描范围。 |
 | `--scan-depth` | `<int>` | `-1`（不限制） | 显式限制扫描阶段遍历深度（适合慢速 MTP 便携设备按浅层探测）。 |
-| `-n`, `--top` | `<int>` | `20` | 每个层级或排行榜输出的最大条目数。 |
+| `-n`, `--top` | `<int>` | `0`（不限） | 限制输出条数（`audit`/`analyze`/`tree`/`categories`/`report`/`dump` 默认 `0` 全量不截断；无 `-m` 的纯 `top` 默认 `100`）。 |
 | `-m`, `--min-size` | `<size>` | `0` | 最小显示空间阈值（如 `50mb`、`1gb`）。 |
 | `-t`, `--threads` | `<int>` | `auto` | 指定并发扫描工作线程数 `1..256`（默认根据 CPU 硬件并发数自动设定为 `8..16`）。 |
 | `-o`, `--output` | `<file>` | `stdout` | 将输出结果直接写入指定文件（UTF-8 编码）。 |
-| `--files` | *(无)* | `false` | 在 `top` 或 `tree` 视图中仅包含普通文件。 |
-| `--folders` | *(无)* | `false` | 在 `top` 或 `tree` 视图中仅包含目录。 |
-| `--ads` | *(无)* | `false` | 使用 `FindFirstStreamW` 扫描 NTFS 备用数据流。 |
-| `--hardlinks` | *(无)* | `false` | 去重 NTFS 硬链接（防止 WinSxS / 系统目录重复累加物理大小）。 |
+| `--files` | *(无)* | `false` | 在 `top`、`tree` 或 `dump` 视图中仅包含普通文件。 |
+| `--folders` | *(无)* | `false` | 在 `top`、`tree` 或 `dump` 视图中仅包含目录。 |
+| `--ads` | *(无)* | `false` | 使用 `FindFirstStreamW` 或原始 `$MFT` 扫描 NTFS 备用数据流。 |
+| `--hardlinks` | *(无)* | `false` | 去重 NTFS 硬链接（配合每目录 `hasHardLinkInSubtree` 位剪枝）。 |
 | `--logical` | *(无)* | `false` | 按逻辑字节大小而非物理簇分配大小进行排序和展示。 |
+| `--no-cache` | *(无)* | `false` | 绕过 180 秒自动失效的 ADB / MTP 本地快照缓存，强制实时重扫。 |
+| `--direct-io` | *(无)* | `false` | 管理员原始 `$MFT` 扫描启用 `FILE_FLAG_NO_BUFFERING`（避免污染系统页缓存）。 |
 | `--non-admin` | *(无)* | `auto` | 强制使用无管理员 `win32-nt` 引擎（零 UAC 弹窗）。 |
-| `--admin`, `--mft` | *(无)* | `auto` | 强制使用管理员原始 NTFS `$MFT` DMA 引擎；非管理员时自动弹出官方 Windows UAC 确认框。 |
+| `--admin`, `--mft` | *(无)* | `auto` | 强制使用管理员原始 NTFS `$MFT` 异步 DMA 引擎；非管理员时自动弹出官方 Windows UAC 确认框并通过命名管道实时转发进度。 |
 | `--no-elevate` | *(无)* | `false` | 禁止弹窗并在无权限时直接返回 JSON `requiresAdmin: true`（适合无头 CI）。 |
 | `--adb` | *(无)* | `auto` | 强制启用 Android ADB 深度存储模式（自动开启 `--unlocaldisk`）。 |
 | `--no-adb`, `--mtp` | *(无)* | `auto` | 强制启用无 ADB 批量 WPD/MTP 模式（无需 USB 调试，自动开启 `--unlocaldisk`）。 |
 | `--mode` | `<name>` | `auto` | 统一模式开关：`auto`、`non-admin`、`admin`、`mft`、`adb`、`no-adb`、`mtp`。 |
 | `--unlocaldisk` | *(无)* | `false` | 启用非本地/手机设备扫描（支持 `mobile:0`、`adb:0`、`adb:<IP>:<PORT>`、`mtp:0`、`wpd:0`）。 |
-| `-j`, `--json` | *(无)* | `false` | 输出结构化 JSON（包含 `telemetry`、`protectedPaths` 与 JSON 错误对象），供程序或 AI Agent 调用。 |
+| `-j`, `--json` | *(无)* | `false` | 输出全量结构化 JSON（内置 `aiGuidance`、`osManagedPaths`、`topUnclassifiedDirs`、`protectedPaths` 与完整 `telemetry`），供 AI Agent 调用。 |
 | `-q`, `--quiet` | *(无)* | `false` | 静默模式，不在 `stderr` 输出扫描耗时与遥测摘要。 |
 
 ### 常用命令示例
@@ -197,29 +201,36 @@ allocsight <command> [path] [options]
 allocsight drives
 allocsight drives --unlocaldisk
 
-# 2. 无管理员扫描 D:\（零 UAC）
-allocsight tree D:\ --non-admin -d 3 -m 100mb -n 20
+# 2. AI 推荐入口：单次全量无截断全景简报（零盲区 + 内置 aiGuidance 风险提示）
+allocsight audit D:\ -d 3 -j
+allocsight audit C:\ --admin --hardlinks --ads -d 3 -j
+allocsight audit "mobile:0" --unlocaldisk -j
 
-# 3. 管理员 / NTFS 原始 $MFT 深度审计 C:\（自动发起 UAC 确认）
-allocsight analyze C:\ --admin -n 40 -j
+# 3. 100% 全树原始 NDJSON/JSONL 流式导出（供 AI 脚本深度检索）
+allocsight dump C:\ --admin --hardlinks -o c_full.jsonl
+allocsight dump "adb:0" --unlocaldisk -o phone_full.jsonl
+
+# 4. 无管理员扫描 D:\（零 UAC）
+allocsight tree D:\ --non-admin -d 3 -m 100mb
+
+# 5. 管理员 / NTFS 原始 $MFT 深度审计 C:\（自动发起 UAC 确认并实时显示进度）
+allocsight analyze C:\ --admin --direct-io -j
 allocsight tree C:\ --admin --hardlinks -d 2
 
-# 4. 筛选 D:\ 中大于 500 MB 且超过 30 天未修改的 AI 模型权重
-allocsight top D:\ --files -f "category:AI Models; allocated>500mb; modified>30days" -n 30
+# 6. 筛选 D:\ 中大于 500 MB 且超过 30 天未修改的全部 AI 模型权重
+allocsight top D:\ --files -f "category:AI Models; allocated>500mb; modified>30days"
 
-# 5. 导出含 [SAFE] / [REVIEW] / [PROTECTED] 三层表格的可点击 Markdown 报告
-allocsight report C:\ --admin -n 40 -o cleanup_report.md -q
+# 7. 导出含 [SAFE] / [REVIEW] / [PROTECTED] 三层表格与 AI 安全提示的 Markdown 报告
+allocsight report C:\ --admin -o cleanup_report.md -q
 
-# 6. 统一手机扫描入口（自动优先 ADB，无调试则无缝切入无 ADB MTP）
-allocsight analyze "mobile:0" --unlocaldisk -n 30
-
-# 7. 显式 ADB 模式（支持 USB 与无线 IP:PORT 自动连接；100% 透视 /data + /sdcard + 卸载残留）
-allocsight tree "adb:0" --unlocaldisk -d 2
-allocsight analyze "adb:192.168.x.x:5555" --unlocaldisk -n 30 -j
+# 8. 显式 ADB 模式（支持 USB 与无线 IP:PORT；覆盖 /data/local/tmp 与外置 /storage/*）
+allocsight tree "adb:0" --unlocaldisk
+allocsight analyze "adb:192.168.x.x:5555" --unlocaldisk -j
+allocsight analyze "adb:0" --unlocaldisk --no-cache -j
 allocsight tree "adb:0/DCIM" --unlocaldisk -d 2
 
-# 8. 显式无 ADB 模式（MTP/WPD — 无需开启 USB 调试）
-allocsight analyze "mtp:0" --unlocaldisk -n 30
+# 9. 显式无 ADB 模式（MTP/WPD — 无需 USB 调试，支持 180 秒本地快照缓存）
+allocsight analyze "mtp:0" --unlocaldisk
 allocsight tree "mtp:0\Download" --unlocaldisk -d 2
 ```
 
@@ -308,8 +319,16 @@ AllocSight 为手机端提供**互补双引擎**（通过 `--unlocaldisk` 或 `-
     }
   ],
   "protectedPaths": [],
+  "osManagedPaths": [],
+  "topUnclassifiedDirs": [],
+  "aiGuidance": {
+    "platform": "windows",
+    "highRiskDoNotManualDelete": [
+      "Windows\\WinSxS: NEVER delete manually — reclaim safely via elevated 'dism /Online /Cleanup-Image /StartComponentCleanup'."
+    ]
+  },
   "telemetry": {
-    "version": "1.2.0",
+    "version": "1.2.1",
     "scanMode": "win32-nt",
     "isAdmin": false,
     "elapsedMs": 62.90,

@@ -31,6 +31,8 @@
 #include <atomic>
 #include <iostream>
 #include <iomanip>
+#include <fstream>
+#include <sstream>
 #include <chrono>
 #include <algorithm>
 
@@ -314,7 +316,7 @@ public:
             pClientInfo->SetStringValue(WPD_CLIENT_NAME, L"AllocSight");
             pClientInfo->SetUnsignedIntegerValue(WPD_CLIENT_MAJOR_VERSION, 1);
             pClientInfo->SetUnsignedIntegerValue(WPD_CLIENT_MINOR_VERSION, 2);
-            pClientInfo->SetUnsignedIntegerValue(WPD_CLIENT_REVISION, 0);
+            pClientInfo->SetUnsignedIntegerValue(WPD_CLIENT_REVISION, 1);
             // Open read-only to prevent write-lock contention with Windows Explorer / active MTP transfers
             pClientInfo->SetUnsignedIntegerValue(WPD_CLIENT_DESIRED_ACCESS, GENERIC_READ);
             pClientInfo->SetUnsignedIntegerValue(WPD_CLIENT_SECURITY_QUALITY_OF_SERVICE, SECURITY_IMPERSONATION);
@@ -879,6 +881,245 @@ private:
     }
 
 public:
+    // Short-term (180s) local MTP snapshot cache keyed by (deviceId, subPath, maxScanDepth),
+    // automatically invalidated whenever storage capacity or free space changes by > 4 MB.
+    static std::wstring getMtpSnapshotPath(const std::wstring& deviceId, const std::wstring& subPath, int maxScanDepth) {
+        wchar_t tmpDir[MAX_PATH]{};
+        DWORD len = GetTempPathW(MAX_PATH, tmpDir);
+        if (len == 0 || len >= MAX_PATH) return L"";
+        std::string key = wideToUtf8(wideLower(deviceId)) + "|" +
+                          wideToUtf8(wideLower(subPath)) + "|" +
+                          std::to_string(maxScanDepth);
+        uint64_t h = FlatStringMap<int>::fnv1a(key);
+        wchar_t hexBuf[32];
+        std::swprintf(hexBuf, 32, L"%016llx", static_cast<unsigned long long>(h));
+        return std::wstring(tmpDir) + L"allocsight_mtp_" + hexBuf + L".snap";
+    }
+
+    static int64_t getMtpSnapshotAgeSeconds(const std::wstring& path) {
+        if (path.empty()) return -1;
+        WIN32_FILE_ATTRIBUTE_DATA fad{};
+        if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad)) return -1;
+        if (fad.nFileSizeHigh == 0 && fad.nFileSizeLow == 0) return -1;
+        uint64_t nowT = fileTimeToTicks(nowFileTime());
+        uint64_t modT = fileTimeToTicks(fad.ftLastWriteTime);
+        if (nowT < modT) return 0;
+        return static_cast<int64_t>((nowT - modT) / 10000000ULL);
+    }
+
+    static std::string sanitizeSnapField(std::string s) {
+        for (char& c : s) {
+            if (c == '\r' || c == '\n') c = ' ';
+        }
+        return s;
+    }
+
+    static bool saveMtpSnapshot(
+        const std::wstring& snapPath,
+        const std::wstring& deviceId,
+        const std::wstring& subPath,
+        int maxScanDepth,
+        bool hasModifiedTime,
+        int64_t totalCapacity,
+        int64_t freeBytes,
+        const FsNode* root)
+    {
+        if (snapPath.empty() || !root) return false;
+        std::wstring tmpPath = snapPath + L".tmp." + std::to_wstring(GetCurrentProcessId());
+        std::ofstream out(tmpPath.c_str(), std::ios::binary | std::ios::trunc);
+        if (!out) return false;
+
+        out << "ALLOCSIGHT_MTP_SNAP_V1\n"
+            << "deviceId=" << sanitizeSnapField(wideToUtf8(deviceId)) << "\n"
+            << "subPath=" << sanitizeSnapField(wideToUtf8(wideLower(subPath))) << "\n"
+            << "maxScanDepth=" << maxScanDepth << "\n"
+            << "hasModifiedTime=" << (hasModifiedTime ? 1 : 0) << "\n"
+            << "totalCapacity=" << totalCapacity << "\n"
+            << "freeBytes=" << freeBytes << "\n"
+            << "---\n";
+
+        auto writeSubtree = [&](auto& self, const FsNode* dir, const std::string& prefix) -> void {
+            for (const auto& c : dir->children) {
+                std::string cname = sanitizeSnapField(wideToUtf8(c->name));
+                if (cname.empty()) continue;
+                std::string rel = prefix.empty() ? cname : (prefix + "/" + cname);
+                if (c->isDirectory()) {
+                    out << "D|" << rel << "\n";
+                    self(self, c, rel);
+                } else if (c->isFile()) {
+                    out << "F|" << c->logicalBytes << "|" << fileTimeToTicks(c->modifiedAt) << "|" << rel << "\n";
+                }
+            }
+        };
+        writeSubtree(writeSubtree, root, "");
+        out.flush();
+        bool ok = static_cast<bool>(out);
+        out.close();
+        if (!ok) {
+            DeleteFileW(tmpPath.c_str());
+            return false;
+        }
+        if (!MoveFileExW(tmpPath.c_str(), snapPath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            DeleteFileW(tmpPath.c_str());
+            return false;
+        }
+        return true;
+    }
+
+    static bool tryLoadMtpSnapshot(
+        const std::wstring& snapPath,
+        const std::wstring& deviceId,
+        const std::wstring& subPath,
+        int maxScanDepth,
+        bool requireModifiedTime,
+        int64_t liveTotalCapacity,
+        int64_t liveFreeBytes,
+        int64_t maxTtlSec,
+        FsNode* root,
+        NodeArena& arena,
+        ScanTelemetry& telemetry,
+        int64_t& outAgeSec)
+    {
+        outAgeSec = -1;
+        if (snapPath.empty() || !root) return false;
+        int64_t ageSec = getMtpSnapshotAgeSeconds(snapPath);
+        if (ageSec < 0 || ageSec > maxTtlSec) return false;
+
+        std::ifstream in(snapPath.c_str(), std::ios::binary);
+        if (!in) return false;
+
+        std::string line;
+        if (!std::getline(in, line)) return false;
+        while (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line != "ALLOCSIGHT_MTP_SNAP_V1") return false;
+
+        std::string hdrDevId, hdrSubPath;
+        int64_t hdrDepth = -999, hdrHasMtime = 0, hdrTotalCap = -1, hdrFreeBytes = -1;
+        bool sawDelim = false;
+        while (std::getline(in, line)) {
+            while (!line.empty() && line.back() == '\r') line.pop_back();
+            if (line == "---") { sawDelim = true; break; }
+            size_t eq = line.find('=');
+            if (eq == std::string::npos) continue;
+            std::string_view k(line.data(), eq);
+            std::string_view v(line.data() + eq + 1, line.size() - eq - 1);
+            if (k == "deviceId") hdrDevId.assign(v.data(), v.size());
+            else if (k == "subPath") hdrSubPath.assign(v.data(), v.size());
+            else if (k == "maxScanDepth") parseInt64Safe(v, hdrDepth);
+            else if (k == "hasModifiedTime") parseInt64Safe(v, hdrHasMtime);
+            else if (k == "totalCapacity") parseInt64Safe(v, hdrTotalCap);
+            else if (k == "freeBytes") parseInt64Safe(v, hdrFreeBytes);
+        }
+        if (!sawDelim) return false;
+        if (hdrDevId != sanitizeSnapField(wideToUtf8(deviceId))) return false;
+        if (hdrSubPath != sanitizeSnapField(wideToUtf8(wideLower(subPath)))) return false;
+        if (hdrDepth != maxScanDepth) return false;
+        if (requireModifiedTime && hdrHasMtime == 0) return false;
+
+        if (liveTotalCapacity > 0 && hdrTotalCap > 0) {
+            if (liveTotalCapacity != hdrTotalCap) return false;
+            if (liveFreeBytes >= 0 && hdrFreeBytes >= 0) {
+                int64_t delta = (liveFreeBytes >= hdrFreeBytes)
+                    ? (liveFreeBytes - hdrFreeBytes) : (hdrFreeBytes - liveFreeBytes);
+                if (delta > 4LL * 1024 * 1024) return false;
+            }
+        }
+
+        std::unordered_map<std::string, FsNode*> dirMap;
+        dirMap.reserve(512);
+        dirMap.emplace("", root);
+        uint64_t nDirs = 0, nFiles = 0;
+        int64_t totalBytes = 0;
+
+        auto getOrCreateDir = [&](std::string_view relDir) -> FsNode* {
+            if (relDir.empty()) return root;
+            std::string key(relDir);
+            auto it = dirMap.find(key);
+            if (it != dirMap.end()) return it->second;
+            FsNode* cur = root;
+            std::string curKey;
+            curKey.reserve(relDir.size());
+            size_t pos = 0;
+            while (pos < relDir.size()) {
+                size_t sl = relDir.find('/', pos);
+                std::string_view seg = (sl == std::string_view::npos) ? relDir.substr(pos) : relDir.substr(pos, sl - pos);
+                if (!seg.empty()) {
+                    if (!curKey.empty()) curKey.push_back('/');
+                    curKey.append(seg.data(), seg.size());
+                    auto dit = dirMap.find(curKey);
+                    if (dit != dirMap.end()) {
+                        cur = dit->second;
+                    } else {
+                        std::wstring segW = utf8ToWide(seg);
+                        wchar_t* pName = arena.copyWideString(segW.c_str(), segW.size());
+                        FsNode* d = arena.create<FsNode>();
+                        d->kind = EntryKind::Directory;
+                        d->name = std::wstring_view(pName, segW.size());
+                        cur->appendChild(d, arena);
+                        dirMap.emplace(curKey, d);
+                        cur = d;
+                        ++nDirs;
+                    }
+                }
+                if (sl == std::string_view::npos) break;
+                pos = sl + 1;
+            }
+            return cur;
+        };
+
+        while (std::getline(in, line)) {
+            while (!line.empty() && line.back() == '\r') line.pop_back();
+            if (line.size() < 3 || line[1] != '|') continue;
+            if (line[0] == 'D') {
+                getOrCreateDir(std::string_view(line).substr(2));
+            } else if (line[0] == 'F') {
+                std::string_view sv(line);
+                size_t p1 = sv.find('|', 2);
+                if (p1 == std::string_view::npos) continue;
+                size_t p2 = sv.find('|', p1 + 1);
+                if (p2 == std::string_view::npos) continue;
+                int64_t fsz = 0, ticksSigned = 0;
+                if (!parseInt64Safe(sv.substr(2, p1 - 2), fsz) || fsz < 0) continue;
+                parseInt64Safe(sv.substr(p1 + 1, p2 - p1 - 1), ticksSigned);
+                std::string_view rel = sv.substr(p2 + 1);
+                if (rel.empty()) continue;
+                size_t lastSl = rel.rfind('/');
+                std::string_view dirPart = (lastSl == std::string_view::npos) ? std::string_view{} : rel.substr(0, lastSl);
+                std::string_view filePart = (lastSl == std::string_view::npos) ? rel : rel.substr(lastSl + 1);
+                if (filePart.empty()) continue;
+
+                FsNode* parentDir = getOrCreateDir(dirPart);
+                std::wstring fileW = utf8ToWide(filePart);
+                wchar_t* pName = arena.copyWideString(fileW.c_str(), fileW.size());
+                FsNode* fNode = arena.create<FsNode>();
+                fNode->kind = EntryKind::RegularFile;
+                fNode->name = std::wstring_view(pName, fileW.size());
+                fNode->logicalBytes = fsz;
+                fNode->allocatedBytes = fsz;
+                if (ticksSigned > 0) {
+                    uint64_t ticks = static_cast<uint64_t>(ticksSigned);
+                    fNode->modifiedAt.dwLowDateTime  = static_cast<DWORD>(ticks & 0xFFFFFFFFULL);
+                    fNode->modifiedAt.dwHighDateTime = static_cast<DWORD>(ticks >> 32);
+                }
+                parentDir->appendChild(fNode, arena);
+                ++nFiles;
+                totalBytes += fsz;
+            }
+        }
+
+        if (nFiles == 0 && nDirs == 0) return false;
+        root->aggregateBottomUp();
+        telemetry.dirsCount.store(nDirs, std::memory_order_relaxed);
+        telemetry.filesCount.store(nFiles, std::memory_order_relaxed);
+        telemetry.logicalTotal.store(totalBytes, std::memory_order_relaxed);
+        telemetry.allocatedTotal.store(totalBytes, std::memory_order_relaxed);
+        telemetry.fromSnapshotCache = true;
+        telemetry.snapshotCacheAgeSec = ageSec;
+        telemetry.threadsUsed = 1;
+        outAgeSec = ageSec;
+        return true;
+    }
+
     static FsNodePtr scan(const std::wstring& target,
                           const ScanConfig& cfg,
                           ScanTelemetry& telemetry,
@@ -1042,19 +1283,37 @@ public:
         root->kind = subPath.empty() ? EntryKind::Volume : EntryKind::Directory;
         root->name = std::wstring_view(rBuf, rootDisplayName.size());
 
+        int64_t liveTotalCap = 0, liveFreeCap = 0;
+        for (const auto& st : targetDev->storages) {
+            liveTotalCap += st.totalBytes;
+            liveFreeCap  += st.freeBytes;
+        }
+        root->volumeTotalBytes = liveTotalCap;
+        root->volumeFreeBytes  = liveFreeCap;
+
         if (volMetrics) {
             volMetrics->fileSystemName = "MTP/WPD";
             volMetrics->clusterBytes = 4096;
-            int64_t totalCap = 0, freeCap = 0;
-            for (const auto& st : targetDev->storages) {
-                totalCap += st.totalBytes;
-                freeCap += st.freeBytes;
-            }
-            volMetrics->totalCapacity = totalCap;
-            volMetrics->freeBytes = freeCap;
+            volMetrics->totalCapacity = liveTotalCap;
+            volMetrics->freeBytes = liveFreeCap;
             volMetrics->isVolumeRoot = subPath.empty();
-            root->volumeTotalBytes = totalCap;
-            root->volumeFreeBytes = freeCap;
+        }
+
+        // 3B. Short-term (180s) local MTP snapshot cache check (avoids slow USB re-scans across consecutive tree/analyze/report commands)
+        constexpr int64_t kMtpSnapshotTtlSec = 180;
+        std::wstring mtpSnapPath = getMtpSnapshotPath(targetDev->deviceId, subPath, cfg.maxScanDepth);
+        if (!cfg.noCache) {
+            int64_t snapAge = -1;
+            if (tryLoadMtpSnapshot(mtpSnapPath, targetDev->deviceId, subPath, cfg.maxScanDepth,
+                                   cfg.needModifiedTime, liveTotalCap, liveFreeCap,
+                                   kMtpSnapshotTtlSec, root, arena, telemetry, snapAge)) {
+                if (!cfg.quietMode) {
+                    std::cerr << "[AllocSight MTP] Reused cached snapshot (" << snapAge
+                              << "s old, TTL=" << kMtpSnapshotTtlSec
+                              << "s; pass --no-cache to force live USB rescan).\n";
+                }
+                return FsNodePtr(root, FsNodeDeleter{std::move(rootArena)});
+            }
         }
 
         // 4. Resolve starting container(s) and initialize directory slot table for cross-folder bulk coalescing
@@ -1313,6 +1572,10 @@ public:
             HRESULT hrEnum = pContent->EnumObjects(0, item.objectId.c_str(), nullptr, &pEnum);
             if (FAILED(hrEnum) || !pEnum) {
                 telemetry.accessErrors.fetch_add(1, std::memory_order_relaxed);
+                if (item.dirSlotIdx < dirSlots.size() && dirSlots[item.dirSlotIdx].node &&
+                    telemetry.inaccessibleRecorded.load(std::memory_order_relaxed) < ScanTelemetry::kMaxInaccessibleEntries) {
+                    telemetry.recordInaccessiblePath(dirSlots[item.dirSlotIdx].node->fullPath());
+                }
                 if (isFatalWpdTransportError(hrEnum)) {
                     ++consecutiveFatalErrors;
                     if (item.depth == 0 || consecutiveFatalErrors >= 2 || !probeDeviceAlive()) {
@@ -1425,6 +1688,16 @@ public:
 
         root->aggregateBottomUp();
         telemetry.threadsUsed = 1;
+
+        // Persist fresh MTP snapshot cache for 180s reuse if scan completed cleanly without USB disconnect/cancel
+        if (SUCCEEDED(fatalTransportHr) &&
+            !telemetry.wasCancelled.load(std::memory_order_relaxed) &&
+            (telemetry.filesCount.load(std::memory_order_relaxed) > 0 ||
+             telemetry.dirsCount.load(std::memory_order_relaxed) > 0)) {
+            saveMtpSnapshot(mtpSnapPath, targetDev->deviceId, subPath, cfg.maxScanDepth,
+                            cfg.needModifiedTime, liveTotalCap, liveFreeCap, root);
+        }
+
         return FsNodePtr(root, FsNodeDeleter{std::move(rootArena)});
     }
 };

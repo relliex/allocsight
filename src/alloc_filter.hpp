@@ -347,7 +347,7 @@ private:
                 uint64_t dirLog = (node->logicalBytes > 0) ? static_cast<uint64_t>(node->logicalBytes) : 0ULL;
                 if (dirLog < minLogicalBound_) return nullptr;
             }
-            if (!hasHardLinks && minAllocatedBound_ > 0) {
+            if ((!hasHardLinks || !node->hasHardLinkInSubtree) && minAllocatedBound_ > 0) {
                 uint64_t dirAlloc = (node->allocatedBytes > 0) ? static_cast<uint64_t>(node->allocatedBytes) : 0ULL;
                 if (dirAlloc < minAllocatedBound_) return nullptr;
             }

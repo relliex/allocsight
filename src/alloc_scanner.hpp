@@ -37,6 +37,9 @@
 #ifndef FILE_OPEN_REPARSE_POINT
 #define FILE_OPEN_REPARSE_POINT 0x00200000UL
 #endif
+#ifndef IO_REPARSE_TAG_WOF
+#define IO_REPARSE_TAG_WOF 0x80000017UL
+#endif
 
 namespace allocsight {
 
@@ -86,12 +89,15 @@ public:
 };
 
 struct ScanConfig {
-    bool includeAltStreams = false;
-    bool detectHardLinks   = false;
-    int  workerThreads     = 0; // 0 = auto-detect hardware concurrency (up to 16)
-    int  maxScanDepth      = -1;
-    bool quietMode         = false;
-    bool needModifiedTime  = true; // False for tree/categories without time filters (2x faster on MTP)
+    bool includeAltStreams        = false;
+    bool detectHardLinks          = false;
+    int  workerThreads            = 0; // 0 = auto-detect hardware concurrency (up to 16)
+    int  maxScanDepth             = -1;
+    bool quietMode                = false;
+    bool needModifiedTime         = true;  // False for tree/categories without time filters (2x faster on MTP)
+    bool noCache                  = false; // Bypass 180s ADB/MTP snapshot cache and force live rescan
+    bool directIoMft              = false; // Opt-in FILE_FLAG_NO_BUFFERING for raw $MFT DMA reads
+    bool forceInteractiveProgress = false; // Enabled by UAC Named Pipe relay when parent stderr is an interactive TTY
 };
 
 struct ScanTelemetry {
@@ -101,11 +107,58 @@ struct ScanTelemetry {
     std::atomic<uint64_t> hardLinksCount{0};
     std::atomic<int64_t>  hardLinksBytesSaved{0};
     std::atomic<uint64_t> accessErrors{0};
+    std::atomic<uint64_t> reparsePointsSkipped{0};
+    std::atomic<uint64_t> cloudPlaceholdersCount{0};
+    std::atomic<int64_t>  cloudPlaceholdersLogicalBytes{0};
     std::atomic<int64_t>  logicalTotal{0};
     std::atomic<int64_t>  allocatedTotal{0};
     std::atomic<bool>     wasCancelled{false};
-    bool backupPrivilegeEnabled = false;
-    int  threadsUsed = 1;
+    bool     backupPrivilegeEnabled   = false;
+    int      threadsUsed              = 1;
+    int64_t  diskstatsCacheAgeSec     = -1;
+    bool     diskstatsStale           = false;
+    bool     diskstatsExceedsLiveDf   = false;
+    int64_t  diskstatsOverflowBytes   = 0;
+    int64_t  crossPartitionDedupBytes = 0;
+    bool     fromSnapshotCache        = false;
+    int64_t  snapshotCacheAgeSec      = -1;
+    int64_t  ntfsMetadataBytes        = 0;
+
+    // High safety ceiling only against pathological infinite loops; preserves full untruncated lists on real disks
+    static constexpr size_t kMaxInaccessibleEntries = 100000;
+    static constexpr size_t kMaxReparseEntries      = 100000;
+    std::atomic<size_t> inaccessibleRecorded{0};
+    std::atomic<size_t> reparseRecorded{0};
+    std::mutex sampleMtx;
+    std::vector<std::string> inaccessiblePaths;
+    std::vector<std::string> reparsePoints;
+
+    void recordInaccessiblePath(const std::wstring& pathW) {
+        if (inaccessibleRecorded.load(std::memory_order_relaxed) >= kMaxInaccessibleEntries) return;
+        std::lock_guard<std::mutex> lk(sampleMtx);
+        if (inaccessiblePaths.size() < kMaxInaccessibleEntries) {
+            inaccessiblePaths.push_back(wideToUtf8(pathW));
+            inaccessibleRecorded.store(inaccessiblePaths.size(), std::memory_order_relaxed);
+        }
+    }
+
+    void recordInaccessiblePathUtf8(std::string pathUtf8) {
+        if (inaccessibleRecorded.load(std::memory_order_relaxed) >= kMaxInaccessibleEntries) return;
+        std::lock_guard<std::mutex> lk(sampleMtx);
+        if (inaccessiblePaths.size() < kMaxInaccessibleEntries) {
+            inaccessiblePaths.push_back(std::move(pathUtf8));
+            inaccessibleRecorded.store(inaccessiblePaths.size(), std::memory_order_relaxed);
+        }
+    }
+
+    void recordReparsePoint(const std::wstring& pathW) {
+        if (reparseRecorded.load(std::memory_order_relaxed) >= kMaxReparseEntries) return;
+        std::lock_guard<std::mutex> lk(sampleMtx);
+        if (reparsePoints.size() < kMaxReparseEntries) {
+            reparsePoints.push_back(wideToUtf8(pathW));
+            reparseRecorded.store(reparsePoints.size(), std::memory_order_relaxed);
+        }
+    }
 };
 
 // Native NT directory enumeration structs & function pointers (resolved dynamically from ntdll.dll)
@@ -221,8 +274,9 @@ public:
         return p;
     }
 
-    static inline bool needsPhysicalQuery(uint32_t attrs) {
-        return (attrs & (FILE_ATTRIBUTE_SPARSE_FILE | FILE_ATTRIBUTE_COMPRESSED)) != 0;
+    static inline bool needsPhysicalQuery(uint32_t attrs, uint32_t reparseTag = 0) noexcept {
+        return (attrs & (FILE_ATTRIBUTE_SPARSE_FILE | FILE_ATTRIBUTE_COMPRESSED)) != 0 ||
+               ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 && reparseTag == IO_REPARSE_TAG_WOF);
     }
 
     static inline int64_t computeAllocatedFast(
@@ -231,6 +285,32 @@ public:
         const VolumeMetrics& vol
     ) {
         if ((attrs & (FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS | FILE_ATTRIBUTE_RECALL_ON_OPEN)) != 0) {
+            return 0;
+        }
+        return vol.alignToCluster(logicalSize);
+    }
+
+    // Use kernel-reported AllocationSize from NtQueryDirectoryFile directly:
+    // On NTFS, small MFT-resident files (< ~700 B) report AllocationSize = roundUp8(EoF) < clusterBytes
+    // and consume 0 external data clusters (exact parity with Windows Explorer & raw $MFT nonRes == 0).
+    static inline int64_t computeAllocatedFromNt(
+        uint32_t attrs,
+        int64_t logicalSize,
+        int64_t ntAlloc,
+        const VolumeMetrics& vol,
+        bool isNtfs
+    ) noexcept {
+        if ((attrs & (FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS | FILE_ATTRIBUTE_RECALL_ON_OPEN)) != 0) {
+            return 0;
+        }
+        if (logicalSize <= 0 && ntAlloc <= 0) return 0;
+        if (isNtfs && ntAlloc >= 0 && ntAlloc < vol.clusterBytes) {
+            return 0;
+        }
+        if (ntAlloc > 0) {
+            return vol.alignToCluster(ntAlloc);
+        }
+        if (ntAlloc == 0) {
             return 0;
         }
         return vol.alignToCluster(logicalSize);
@@ -247,7 +327,7 @@ public:
             return 0;
         }
         int64_t rawBytes = logicalSize;
-        if ((attrs & (FILE_ATTRIBUTE_SPARSE_FILE | FILE_ATTRIBUTE_COMPRESSED)) != 0) {
+        if ((attrs & (FILE_ATTRIBUTE_SPARSE_FILE | FILE_ATTRIBUTE_COMPRESSED | FILE_ATTRIBUTE_REPARSE_POINT)) != 0) {
             DWORD high = 0;
             std::wstring longPath = ensureLongPathPrefix(fullPath);
             DWORD low = GetCompressedFileSizeW(longPath.c_str(), &high);
@@ -316,6 +396,7 @@ public:
         VolumeMetrics vol(norm);
         if (outVol) *outVol = vol;
 
+        const bool isNtfs = (asciiLower(vol.fileSystemName) == "ntfs");
         bool checkStreams = cfg.includeAltStreams && vol.supportsStreams;
         const auto& ntApi = nt_detail::NtApiTable::instance();
 
@@ -365,7 +446,7 @@ public:
 
         std::atomic<bool> progressDone{false};
         std::thread ticker;
-        bool isInteractive = (!cfg.quietMode && _isatty(_fileno(stderr)) != 0);
+        bool isInteractive = (!cfg.quietMode && (cfg.forceInteractiveProgress || _isatty(_fileno(stderr)) != 0));
         if (isInteractive) {
             HANDLE hErr = GetStdHandle(STD_ERROR_HANDLE);
             DWORD mode = 0;
@@ -468,8 +549,8 @@ public:
             fileStack.reserve(1024);
 
             // Thread-local batched telemetry counters (eliminates per-file cross-core atomic cache-line bouncing)
-            uint64_t lFiles = 0, lDirs = 0, lErrs = 0, lAds = 0, lHardLinks = 0;
-            int64_t  lLog = 0, lAlloc = 0, lHardLinkSaved = 0;
+            uint64_t lFiles = 0, lDirs = 0, lErrs = 0, lAds = 0, lHardLinks = 0, lReparse = 0, lCloudCnt = 0;
+            int64_t  lLog = 0, lAlloc = 0, lHardLinkSaved = 0, lCloudLog = 0;
 
             auto flushTelemetry = [&](bool force) {
                 if (!force && lFiles < 256 && lDirs < 32 && lErrs < 8) return;
@@ -479,6 +560,9 @@ public:
                 if (lAds)           { telemetry.altStreamsCount.fetch_add(lAds, std::memory_order_relaxed); lAds = 0; }
                 if (lHardLinks)     { telemetry.hardLinksCount.fetch_add(lHardLinks, std::memory_order_relaxed); lHardLinks = 0; }
                 if (lHardLinkSaved) { telemetry.hardLinksBytesSaved.fetch_add(lHardLinkSaved, std::memory_order_relaxed); lHardLinkSaved = 0; }
+                if (lReparse)       { telemetry.reparsePointsSkipped.fetch_add(lReparse, std::memory_order_relaxed); lReparse = 0; }
+                if (lCloudCnt)      { telemetry.cloudPlaceholdersCount.fetch_add(lCloudCnt, std::memory_order_relaxed); lCloudCnt = 0; }
+                if (lCloudLog)      { telemetry.cloudPlaceholdersLogicalBytes.fetch_add(lCloudLog, std::memory_order_relaxed); lCloudLog = 0; }
                 if (lLog)           { telemetry.logicalTotal.fetch_add(lLog, std::memory_order_relaxed); lLog = 0; }
                 if (lAlloc)         { telemetry.allocatedTotal.fetch_add(lAlloc, std::memory_order_relaxed); lAlloc = 0; }
             };
@@ -531,13 +615,25 @@ public:
                     pat.c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
                 if (hFind == INVALID_HANDLE_VALUE) {
                     ++lErrs;
+                    if (telemetry.inaccessibleRecorded.load(std::memory_order_relaxed) < ScanTelemetry::kMaxInaccessibleEntries) {
+                        telemetry.recordInaccessiblePath(dirNode->fullPath());
+                    }
                 } else {
                     do {
                         const wchar_t* entryName = fd.cFileName;
                         if (entryName[0] == L'.' && (entryName[1] == L'\0' || (entryName[1] == L'.' && entryName[2] == L'\0'))) {
                             continue;
                         }
-                        if (!isSafeDirectoryTraversal(fd)) continue;
+                        if (!isSafeDirectoryTraversal(fd)) {
+                            ++lReparse;
+                            if (telemetry.reparseRecorded.load(std::memory_order_relaxed) < ScanTelemetry::kMaxReparseEntries) {
+                                std::wstring rp = dirNode->fullPath();
+                                if (!rp.empty() && rp.back() != L'\\') rp.push_back(L'\\');
+                                rp.append(entryName);
+                                telemetry.recordReparsePoint(rp);
+                            }
+                            continue;
+                        }
 
                         size_t nameLen = wcslen(entryName);
                         wchar_t* nameBuf = localArena.copyWideString(entryName, nameLen);
@@ -558,7 +654,11 @@ public:
                             ++lDirs;
                         } else {
                             int64_t logSz = (static_cast<int64_t>(fd.nFileSizeHigh) << 32) | static_cast<int64_t>(fd.nFileSizeLow);
-                            int64_t allocSz = needsPhysicalQuery(fd.dwFileAttributes)
+                            if ((fd.dwFileAttributes & (FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS | FILE_ATTRIBUTE_RECALL_ON_OPEN)) != 0) {
+                                ++lCloudCnt;
+                                lCloudLog += logSz;
+                            }
+                            int64_t allocSz = needsPhysicalQuery(fd.dwFileAttributes, fd.dwReserved0)
                                 ? computeAllocatedBytes(node->fullPath(), fd.dwFileAttributes, logSz, vol)
                                 : computeAllocatedFast(fd.dwFileAttributes, logSz, vol);
                             node->kind = EntryKind::RegularFile;
@@ -633,6 +733,7 @@ public:
                     while (true) {
                         ULONG nextOff = 0, attrs = 0, nameBytes = 0, eaSize = 0;
                         int64_t eof = 0;
+                        int64_t ntAlloc = -1;
                         uint64_t fid = 0;
                         LARGE_INTEGER cTime{}, aTime{}, wTime{};
                         const wchar_t* fname = nullptr;
@@ -644,6 +745,7 @@ public:
                             nameBytes = inf->FileNameLength;
                             eaSize    = inf->EaSize;
                             eof       = inf->EndOfFile.QuadPart;
+                            ntAlloc   = inf->AllocationSize.QuadPart;
                             fid       = static_cast<uint64_t>(inf->FileId.QuadPart);
                             cTime     = inf->CreationTime;
                             aTime     = inf->LastAccessTime;
@@ -656,6 +758,7 @@ public:
                             nameBytes = inf->FileNameLength;
                             eaSize    = inf->EaSize;
                             eof       = inf->EndOfFile.QuadPart;
+                            ntAlloc   = inf->AllocationSize.QuadPart;
                             cTime     = inf->CreationTime;
                             aTime     = inf->LastAccessTime;
                             wTime     = inf->LastWriteTime;
@@ -665,7 +768,15 @@ public:
                         size_t nlen = nameBytes / sizeof(wchar_t);
                         bool isDot = (nlen == 1 && fname[0] == L'.') ||
                                      (nlen == 2 && fname[0] == L'.' && fname[1] == L'.');
-                        if (!isDot && isSafeReparseTag(attrs, eaSize)) {
+                        if (!isDot && !isSafeReparseTag(attrs, eaSize)) {
+                            ++lReparse;
+                            if (telemetry.reparseRecorded.load(std::memory_order_relaxed) < ScanTelemetry::kMaxReparseEntries) {
+                                std::wstring rp = dirNode->fullPath();
+                                if (!rp.empty() && rp.back() != L'\\') rp.push_back(L'\\');
+                                rp.append(fname, nlen);
+                                telemetry.recordReparsePoint(rp);
+                            }
+                        } else if (!isDot) {
                             wchar_t* nameBuf = localArena.copyWideString(fname, nlen);
                             FsNode* node = localArena.create<FsNode>();
                             node->name = std::wstring_view(nameBuf, nlen);
@@ -685,9 +796,19 @@ public:
                             } else {
                                 node->kind = EntryKind::RegularFile;
                                 node->logicalBytes = eof;
-                                int64_t allocSz = needsPhysicalQuery(attrs)
-                                    ? computeAllocatedBytes(node->fullPath(), attrs, eof, vol)
-                                    : computeAllocatedFast(attrs, eof, vol);
+                                int64_t allocSz = 0;
+                                bool isWof = ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 && eaSize == IO_REPARSE_TAG_WOF);
+                                if ((attrs & (FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS | FILE_ATTRIBUTE_RECALL_ON_OPEN)) != 0) {
+                                    allocSz = 0;
+                                    ++lCloudCnt;
+                                    lCloudLog += eof;
+                                } else if (isNtfs && !isWof && ntAlloc >= 0 && ntAlloc < vol.clusterBytes) {
+                                    allocSz = 0; // Resident in 1 KB $MFT record (0 external data clusters)
+                                } else if (needsPhysicalQuery(attrs, eaSize)) {
+                                    allocSz = computeAllocatedBytes(node->fullPath(), attrs, eof, vol);
+                                } else {
+                                    allocSz = computeAllocatedFromNt(attrs, eof, ntAlloc, vol, isNtfs);
+                                }
                                 node->allocatedBytes = allocSz;
 
                                 if (cfg.detectHardLinks) {
@@ -792,6 +913,9 @@ public:
                                 ntApi.closeHandle(hChild);
                             } else {
                                 ++lErrs;
+                                if (telemetry.inaccessibleRecorded.load(std::memory_order_relaxed) < ScanTelemetry::kMaxInaccessibleEntries) {
+                                    telemetry.recordInaccessiblePath(ch->fullPath());
+                                }
                             }
                         } else {
                             localTasks.push_back(DirTask{ch, depth + 1});
@@ -866,6 +990,9 @@ public:
                     HANDLE hDir = openFullDirHandle(task.dirNode);
                     if (hDir == INVALID_HANDLE_VALUE) {
                         ++lErrs;
+                        if (telemetry.inaccessibleRecorded.load(std::memory_order_relaxed) < ScanTelemetry::kMaxInaccessibleEntries) {
+                            telemetry.recordInaccessiblePath(task.dirNode->fullPath());
+                        }
                         flushTelemetry(false);
                     } else {
                         scanDirHandle(scanDirHandle, hDir, task.dirNode, task.depth, 0);

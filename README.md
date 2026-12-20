@@ -160,36 +160,40 @@ allocsight <command> [path] [options]
 | Command | Description |
 | :--- | :--- |
 | `drives` | Enumerate all mounted logical volumes with filesystem type, cluster size, capacity, and usage ratio. |
-| `tree <path>` | Render a hierarchical proportional directory tree ordered by physical cluster allocation. |
-| `top <path>` | List the Top-N largest files and/or directories across the scanned subtree. |
-| `categories <path>` | Aggregate physical and logical storage usage by developer/AI file categories and extensions. |
-| `analyze <path>` | Execute heuristic space cleanup diagnostics (`[SAFE]` vs. `[REVIEW]`) in terminal or JSON format. |
-| `report <path>` | Generate a comprehensive Markdown cleanup report with clickable `file:///` navigation links. |
+| `audit <path>` | **Recommended for AI**: Single-pass full untruncated briefing (`volume`, `tree`, all categories/extensions, heavy files & dirs, 3-tier diagnostics, `osManagedPaths`, `topUnclassifiedDirs`, embedded `aiGuidance`, and full `telemetry`). |
+| `dump <path>` | Stream 100% of every scanned directory and file as NDJSON/JSONL with zero truncation and O(1) extra RAM (for AI scripts & full-disk queries). |
+| `tree <path>` | Render a hierarchical proportional directory tree ordered by physical cluster allocation (defaults to depth `2` PC / `4` Mobile; untruncated siblings). |
+| `top <path>` | List the largest files and/or directories across the scanned subtree (untruncated when `-m` or `-n 0` is used). |
+| `categories <path>` | Aggregate physical and logical storage usage across all developer/AI categories and file extensions (untruncated). |
+| `analyze <path>` | Execute full untruncated 3-tier cleanup diagnostics plus `osManagedPaths`, `topUnclassifiedDirs`, and embedded `aiGuidance`. |
+| `report <path>` | Generate a comprehensive Markdown cleanup report with clickable `file:///` links and embedded AI safety guidance. |
 
 ### Options
 
 | Flag | Argument | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `-f`, `--filter` | `<expr>` | *(none)* | Apply semicolon-delimited filter predicates before aggregation/rendering. |
-| `-d`, `--depth` | `<int>` | `2` | Maximum directory tree depth to **display** in `tree` mode (`-1` = unlimited). Does not truncate scan accuracy. |
+| `-d`, `--depth` | `<int>` | `2` PC / `4` Mobile (`3` PC for `audit`) | Maximum directory tree depth to **display** (`-1` = unlimited). Does not truncate scan accuracy. |
 | `--scan-depth` | `<int>` | `-1` (unlimited) | Explicitly limit directory traversal depth during scan (useful for slow MTP devices). |
-| `-n`, `--top` | `<int>` | `20` | Maximum number of entries displayed per level or ranked table. |
+| `-n`, `--top` | `<int>` | `0` (unlimited) | Limit entries per level/list (`0` = unlimited across `audit`/`analyze`/`tree`/`categories`/`report`/`dump`; plain `top` without `-m` defaults to `100`). |
 | `-m`, `--min-size` | `<size>` | `0` | Minimum allocated size threshold to display (e.g., `50mb`, `1gb`). |
 | `-t`, `--threads` | `<int>` | `auto` | Explicit worker thread count `1..256` (defaults to hardware concurrency, clamped to `8..16`). |
 | `-o`, `--output` | `<file>` | `stdout` | Write output directly to the specified file path (UTF-8). |
-| `--files` | *(none)* | `false` | Restrict `top` or `tree` output to regular files only. |
-| `--folders` | *(none)* | `false` | Restrict `top` or `tree` output to directories only. |
-| `--ads` | *(none)* | `false` | Inspect NTFS Alternate Data Streams via `FindFirstStreamW`. |
-| `--hardlinks` | *(none)* | `false` | Deduplicate NTFS hard links (avoids double counting in WinSxS/system folders). |
+| `--files` | *(none)* | `false` | Restrict `top`, `tree`, or `dump` output to regular files only. |
+| `--folders` | *(none)* | `false` | Restrict `top`, `tree`, or `dump` output to directories only. |
+| `--ads` | *(none)* | `false` | Inspect NTFS Alternate Data Streams via `FindFirstStreamW` or raw `$MFT`. |
+| `--hardlinks` | *(none)* | `false` | Deduplicate NTFS hard links with per-directory `hasHardLinkInSubtree` pruning. |
 | `--logical` | *(none)* | `false` | Sort and report by logical byte length instead of cluster-allocated size. |
+| `--no-cache` | *(none)* | `false` | Bypass the 180s auto-invalidating ADB/MTP local snapshot cache and force a live rescan. |
+| `--direct-io` | *(none)* | `false` | Use `FILE_FLAG_NO_BUFFERING` for Admin raw `$MFT` DMA reads (keeps OS page cache untouched). |
 | `--non-admin` | *(none)* | `auto` | Force standard Non-Admin `win32-nt` engine (zero UAC prompts). |
-| `--admin`, `--mft` | *(none)* | `auto` | Force Admin raw NTFS `$MFT` DMA engine; automatically prompts official Windows UAC consent if not elevated. |
+| `--admin`, `--mft` | *(none)* | `auto` | Force Admin raw NTFS `$MFT` async DMA engine; prompts Windows UAC consent with real-time Named Pipe progress streaming if not elevated. |
 | `--no-elevate` | *(none)* | `false` | Fail fast with JSON `requiresAdmin: true` instead of popping a UAC prompt (ideal for headless CI). |
 | `--adb` | *(none)* | `auto` | Force Android ADB deep storage mode (implies `--unlocaldisk`). |
 | `--no-adb`, `--mtp` | *(none)* | `auto` | Force No-ADB bulk WPD/MTP mode without USB debugging (implies `--unlocaldisk`). |
 | `--mode` | `<name>` | `auto` | Unified entry selector: `auto`, `non-admin`, `admin`, `mft`, `adb`, `no-adb`, `mtp`. |
 | `--unlocaldisk` | *(none)* | `false` | Enable scanning portable/Android devices (`mobile:0`, `adb:0`, `adb:<IP>:<PORT>`, `mtp:0`, `wpd:0`). |
-| `-j`, `--json` | *(none)* | `false` | Emit structured JSON output (including `telemetry`, `protectedPaths`, and JSON error objects) for AI agents. |
+| `-j`, `--json` | *(none)* | `false` | Emit structured JSON (including embedded `aiGuidance`, `osManagedPaths`, `topUnclassifiedDirs`, `protectedPaths`, and full `telemetry`) for AI agents. |
 | `-q`, `--quiet` | *(none)* | `false` | Suppress scan telemetry summary on `stderr`. |
 
 ### Usage Examples
@@ -199,29 +203,36 @@ allocsight <command> [path] [options]
 allocsight drives
 allocsight drives --unlocaldisk
 
-# 2. Standard Non-Admin PC scan (zero UAC)
-allocsight tree D:\ --non-admin -d 3 -m 100mb -n 20
+# 2. Recommended single-pass full untruncated AI briefing (zero blind spots)
+allocsight audit D:\ -d 3 -j
+allocsight audit C:\ --admin --hardlinks --ads -d 3 -j
+allocsight audit "mobile:0" --unlocaldisk -j
 
-# 3. Administrator / Raw NTFS $MFT audit of C:\ (auto-requests UAC confirmation)
-allocsight analyze C:\ --admin -n 40 -j
+# 3. Stream 100% of every file & directory as NDJSON/JSONL for AI scripts
+allocsight dump C:\ --admin --hardlinks -o c_full.jsonl
+allocsight dump "adb:0" --unlocaldisk -o phone_full.jsonl
+
+# 4. Standard Non-Admin PC scan (zero UAC)
+allocsight tree D:\ --non-admin -d 3 -m 100mb
+
+# 5. Administrator / Raw NTFS $MFT audit of C:\ (auto-requests UAC with live progress)
+allocsight analyze C:\ --admin --direct-io -j
 allocsight tree C:\ --admin --hardlinks -d 2
 
-# 4. Identify Top 30 largest individual files filtered by AI model weights
-allocsight top D:\ --files -f "category:AI Models; allocated>500mb; modified>30days" -n 30
+# 6. Identify all AI model weights >= 500 MB unmodified for > 30 days
+allocsight top D:\ --files -f "category:AI Models; allocated>500mb; modified>30days"
 
-# 5. Export a clickable Markdown cleanup report with [SAFE] / [REVIEW] / [PROTECTED] tables
-allocsight report C:\ --admin -n 40 -o cleanup_report.md -q
+# 7. Export a clickable Markdown cleanup report with [SAFE] / [REVIEW] / [PROTECTED] & AI safety notes
+allocsight report C:\ --admin -o cleanup_report.md -q
 
-# 6. Unified mobile scan (auto-picks ADB if online, else falls back to No-ADB MTP)
-allocsight analyze "mobile:0" --unlocaldisk -n 30
-
-# 7. Explicit ADB Mode (USB or wireless IP:PORT with auto-connect; 100% /data + /sdcard + orphan apps)
-allocsight tree "adb:0" --unlocaldisk -d 2
-allocsight analyze "adb:192.168.x.x:5555" --unlocaldisk -n 30 -j
+# 8. Explicit ADB Mode (USB or wireless IP:PORT; includes /data/local/tmp & external /storage/*)
+allocsight tree "adb:0" --unlocaldisk
+allocsight analyze "adb:192.168.x.x:5555" --unlocaldisk -j
+allocsight analyze "adb:0" --unlocaldisk --no-cache -j
 allocsight tree "adb:0/DCIM" --unlocaldisk -d 2
 
-# 8. Explicit No-ADB Mode (MTP/WPD — zero USB debugging required)
-allocsight analyze "mtp:0" --unlocaldisk -n 30
+# 9. Explicit No-ADB Mode (MTP/WPD — zero USB debugging required; 180s local snapshot cache)
+allocsight analyze "mtp:0" --unlocaldisk
 allocsight tree "mtp:0\Download" --unlocaldisk -d 2
 ```
 
@@ -311,8 +322,16 @@ Passing `-j` / `--json` to any command emits deterministic, strictly escaped UTF
     }
   ],
   "protectedPaths": [],
+  "osManagedPaths": [],
+  "topUnclassifiedDirs": [],
+  "aiGuidance": {
+    "platform": "windows",
+    "highRiskDoNotManualDelete": [
+      "Windows\\WinSxS: NEVER delete manually — reclaim safely via elevated 'dism /Online /Cleanup-Image /StartComponentCleanup'."
+    ]
+  },
   "telemetry": {
-    "version": "1.2.0",
+    "version": "1.2.1",
     "scanMode": "win32-nt",
     "isAdmin": false,
     "elapsedMs": 62.90,

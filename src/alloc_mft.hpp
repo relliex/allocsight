@@ -274,7 +274,9 @@ public:
                 if (nonRes == 0 && attrLen >= 24) {
                     uint32_t valLen = readU32(rec + off + 16);
                     sLog = static_cast<int64_t>(valLen);
-                    sAlloc = vol.alignToCluster(sLog);
+                    // Resident $DATA lives inline inside the 1 KB $MFT record (0 external data clusters),
+                    // matching Windows File Explorer 'Size on disk' and win32-nt NtQueryDirectoryFile.
+                    sAlloc = 0;
                     validData = true;
                 } else if (nonRes != 0 && attrLen >= 64) {
                     int64_t lowestVcn = readI64(rec + off + 16);
@@ -591,6 +593,10 @@ public:
         uint64_t totalFilesCounted = 0;
         uint64_t totalAdsCounted = 0;
         uint64_t totalHardLinks = 0;
+        uint64_t totalReparseSkipped = 0;
+        uint64_t totalCloudCount = 0;
+        int64_t  totalCloudLogBytes = 0;
+        int64_t  totalNtfsMetaBytes = 0;
         int64_t  totalHardLinkSaved = 0;
         int64_t  totalLogBytes = 0;
         int64_t  totalAllocBytes = 0;
@@ -653,8 +659,40 @@ public:
 
         for (const auto& wk : workers) {
             for (const auto& r : wk.baseRecords) {
-                if (isSystemMetadataFrn(r.frn)) continue;
+                if (isSystemMetadataFrn(r.frn)) {
+                    if (r.hasPrimaryData() && r.allocatedBytes > 0) {
+                        totalNtfsMetaBytes += r.allocatedBytes;
+                    }
+                    continue;
+                }
                 if (r.hasReparseTag() && !ParallelScanner::isSafeReparseTag(r.winAttrs | FILE_ATTRIBUTE_REPARSE_POINT, r.reparseTag)) {
+                    ++totalReparseSkipped;
+                    if (r.hasPrimaryName() &&
+                        telemetry.reparseRecorded.load(std::memory_order_relaxed) < ScanTelemetry::kMaxReparseEntries) {
+                        int32_t pDepth = resolveDirDepth(r.primaryName.parentFrn);
+                        if (pDepth >= 0 && r.primaryName.parentFrn < totalRecords &&
+                            dirNodeByFrn[static_cast<size_t>(r.primaryName.parentFrn)] != nullptr) {
+                            std::wstring rp;
+                            // Reconstruct parent chain up to root (only runs for <= 32 sample reparse points!)
+                            std::vector<std::wstring_view> segs;
+                            segs.push_back(r.primaryName.name);
+                            uint64_t cur = r.primaryName.parentFrn;
+                            for (int guard = 0; guard < 128 && cur < totalRecords; ++guard) {
+                                FsNode* dn = dirNodeByFrn[static_cast<size_t>(cur)];
+                                if (!dn) break;
+                                segs.push_back(dn->name);
+                                if (cur == targetRootFrn) break;
+                                uint64_t nxt = dirParentByFrn[static_cast<size_t>(cur)];
+                                if (nxt == cur) break;
+                                cur = nxt;
+                            }
+                            for (auto it = segs.rbegin(); it != segs.rend(); ++it) {
+                                if (!rp.empty() && rp.back() != L'\\') rp.push_back(L'\\');
+                                rp.append(it->data(), it->size());
+                            }
+                            if (!rp.empty()) telemetry.recordReparsePoint(rp);
+                        }
+                    }
                     continue;
                 }
 
@@ -675,13 +713,16 @@ public:
                 }
 
                 int64_t logSz = r.hasPrimaryData() ? r.logicalBytes : r.fnLogicalBytes;
-                int64_t allocSz = r.hasPrimaryData() ? r.allocatedBytes : vol.alignToCluster(r.fnAllocatedBytes);
+                int64_t allocSz = r.hasPrimaryData() ? r.allocatedBytes
+                    : ((r.fnAllocatedBytes >= vol.clusterBytes) ? vol.alignToCluster(r.fnAllocatedBytes) : 0);
                 // Windows CompactOS (WOF): primary $DATA is sparse 0B while true compressed payload is in :WofCompressedData
                 if (r.wofAllocatedBytes > 0 && (allocSz == 0 || (r.hasReparseTag() && r.reparseTag == IO_REPARSE_TAG_WOF))) {
                     allocSz = r.wofAllocatedBytes;
                 }
                 if ((r.winAttrs & (FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS | FILE_ATTRIBUTE_RECALL_ON_OPEN)) != 0) {
                     allocSz = 0;
+                    ++totalCloudCount;
+                    totalCloudLogBytes += logSz;
                 }
 
                 bool emittedPrimaryLink = false;
@@ -752,6 +793,10 @@ public:
         telemetry.altStreamsCount.store(totalAdsCounted, std::memory_order_relaxed);
         telemetry.hardLinksCount.store(totalHardLinks, std::memory_order_relaxed);
         telemetry.hardLinksBytesSaved.store(totalHardLinkSaved, std::memory_order_relaxed);
+        telemetry.reparsePointsSkipped.store(totalReparseSkipped, std::memory_order_relaxed);
+        telemetry.cloudPlaceholdersCount.store(totalCloudCount, std::memory_order_relaxed);
+        telemetry.cloudPlaceholdersLogicalBytes.store(totalCloudLogBytes, std::memory_order_relaxed);
+        telemetry.ntfsMetadataBytes = totalNtfsMetaBytes;
         telemetry.logicalTotal.store(totalLogBytes, std::memory_order_relaxed);
         telemetry.allocatedTotal.store(totalAllocBytes, std::memory_order_relaxed);
 
@@ -876,6 +921,7 @@ public:
         }
 
         const uint64_t bytesPerCluster = static_cast<uint64_t>(volData.BytesPerCluster);
+        const uint64_t bytesPerSector  = (volData.BytesPerSector >= 512) ? static_cast<uint64_t>(volData.BytesPerSector) : 512ULL;
         const size_t   recSize         = static_cast<size_t>(volData.BytesPerFileRecordSegment);
         const uint64_t mftValidBytes   = static_cast<uint64_t>(volData.MftValidDataLength.QuadPart);
 
@@ -1009,14 +1055,68 @@ public:
         telemetry.threadsUsed = parseThreads;
 
         constexpr size_t kChunkBytes = 4 * 1024 * 1024;
-        const size_t alignedChunk = (kChunkBytes / bytesPerCluster) * bytesPerCluster;
+        const size_t alignUnit = static_cast<size_t>((std::max)(bytesPerCluster, bytesPerSector));
+        const size_t alignedChunk = (kChunkBytes / alignUnit) * alignUnit;
         constexpr size_t kPoolSlots = 8;
 
+        // Page-aligned RAII slab buffer (required for FILE_FLAG_NO_BUFFERING DMA and zero-copy async OVERLAPPED reads)
+        struct AlignedSlab {
+            uint8_t* ptr = nullptr;
+            size_t   cap = 0;
+            AlignedSlab() = default;
+            explicit AlignedSlab(size_t sz) {
+                if (sz > 0) {
+                    ptr = static_cast<uint8_t*>(VirtualAlloc(nullptr, sz, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+                    if (ptr) cap = sz;
+                }
+            }
+            ~AlignedSlab() {
+                if (ptr) VirtualFree(ptr, 0, MEM_RELEASE);
+            }
+            AlignedSlab(const AlignedSlab&) = delete;
+            AlignedSlab& operator=(const AlignedSlab&) = delete;
+            AlignedSlab(AlignedSlab&& o) noexcept : ptr(o.ptr), cap(o.cap) { o.ptr = nullptr; o.cap = 0; }
+            AlignedSlab& operator=(AlignedSlab&& o) noexcept {
+                if (this != &o) {
+                    if (ptr) VirtualFree(ptr, 0, MEM_RELEASE);
+                    ptr = o.ptr; cap = o.cap;
+                    o.ptr = nullptr; o.cap = 0;
+                }
+                return *this;
+            }
+            uint8_t* data() const noexcept { return ptr; }
+        };
+
         struct ChunkSlot {
-            std::vector<uint8_t> data;
+            AlignedSlab data;
             size_t validBytes = 0;
             uint64_t startFrn = 0;
         };
+
+        // Open dedicated async OVERLAPPED handle for double-buffered DMA streaming (with optional FILE_FLAG_NO_BUFFERING)
+        DWORD asyncFlags = FILE_FLAG_OVERLAPPED | (cfg.directIoMft ? FILE_FLAG_NO_BUFFERING : FILE_FLAG_SEQUENTIAL_SCAN);
+        HANDLE hVolRead = CreateFileW(
+            volDevice.c_str(),
+            GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            nullptr,
+            OPEN_EXISTING,
+            asyncFlags,
+            nullptr
+        );
+        bool useAsyncOverlapped = (hVolRead != INVALID_HANDLE_VALUE);
+        if (!useAsyncOverlapped && cfg.directIoMft) {
+            hVolRead = CreateFileW(
+                volDevice.c_str(),
+                GENERIC_READ,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                nullptr,
+                OPEN_EXISTING,
+                FILE_FLAG_OVERLAPPED | FILE_FLAG_SEQUENTIAL_SCAN,
+                nullptr
+            );
+            useAsyncOverlapped = (hVolRead != INVALID_HANDLE_VALUE);
+        }
 
         std::mutex pipeMtx;
         std::condition_variable cvFree;
@@ -1027,14 +1127,20 @@ public:
 
         for (size_t i = 0; i < kPoolSlots; ++i) {
             ChunkSlot slot;
-            slot.data.resize(alignedChunk);
+            slot.data = AlignedSlab(alignedChunk);
+            if (!slot.data.data()) {
+                if (hVolRead != INVALID_HANDLE_VALUE) CloseHandle(hVolRead);
+                CloseHandle(hVol);
+                setFail("VirtualAlloc failed for MFT DMA chunk buffer.");
+                return nullptr;
+            }
             freeSlots.push_back(std::move(slot));
         }
 
         std::atomic<uint64_t> recordsRead{0};
         std::atomic<bool> progressDone{false};
         std::thread ticker;
-        bool isInteractive = (!cfg.quietMode && _isatty(_fileno(stderr)) != 0);
+        bool isInteractive = (!cfg.quietMode && (cfg.forceInteractiveProgress || _isatty(_fileno(stderr)) != 0));
         if (isInteractive) {
             HANDLE hErr = GetStdHandle(STD_ERROR_HANDLE);
             DWORD mode = 0;
@@ -1099,35 +1205,84 @@ public:
             });
         }
 
-        // Sequential I/O producer loop across all $MFT extents
+        // Pre-flatten all $MFT extent read operations (sector-aligned for FILE_FLAG_NO_BUFFERING + double-buffered OVERLAPPED DMA)
+        struct MftReadOp {
+            uint64_t diskOffset  = 0;
+            uint64_t vcnOffset   = 0;
+            DWORD    ioBytes     = 0;
+            DWORD    validLimit  = 0;
+        };
+        std::vector<MftReadOp> readOps;
+        readOps.reserve(static_cast<size_t>(mftValidBytes / alignedChunk) + extents.size() + 4);
+
         uint64_t bytesRemaining = mftValidBytes;
         for (const auto& ext : extents) {
-            if (bytesRemaining == 0 || g_cancelRequested.load(std::memory_order_relaxed)) {
-                if (g_cancelRequested.load(std::memory_order_relaxed)) {
-                    telemetry.wasCancelled.store(true, std::memory_order_relaxed);
-                }
-                break;
-            }
+            if (bytesRemaining == 0) break;
             uint64_t extBytes = ext.clusterCount * bytesPerCluster;
             uint64_t extStartByte = ext.startVcn * bytesPerCluster;
             if (extStartByte >= mftValidBytes) break;
             uint64_t toProcess = (std::min)(extBytes, mftValidBytes - extStartByte);
             if (ext.startLcn < 0) {
-                if (bytesRemaining > toProcess) bytesRemaining -= toProcess;
-                else bytesRemaining = 0;
+                bytesRemaining = (bytesRemaining > toProcess) ? (bytesRemaining - toProcess) : 0;
                 continue;
             }
+            uint64_t diskBase = static_cast<uint64_t>(ext.startLcn) * bytesPerCluster;
+            uint64_t offInExt = 0;
+            while (offInExt < toProcess) {
+                uint64_t remValid = toProcess - offInExt;
+                uint64_t remExt   = extBytes - offInExt;
+                uint64_t want     = (std::min)(static_cast<uint64_t>(alignedChunk), remValid);
+                uint64_t validLim = (want / recSize) * recSize;
+                if (validLim == 0) break;
 
-            LARGE_INTEGER seekPos{};
-            seekPos.QuadPart = ext.startLcn * static_cast<int64_t>(bytesPerCluster);
-            if (!SetFilePointerEx(hVol, seekPos, nullptr, FILE_BEGIN)) {
-                telemetry.accessErrors.fetch_add(1, std::memory_order_relaxed);
-                continue;
+                // Round I/O transfer up to sector boundary within the extent so FILE_FLAG_NO_BUFFERING always succeeds
+                uint64_t ioSz = ((want + bytesPerSector - 1) / bytesPerSector) * bytesPerSector;
+                if (ioSz > alignedChunk) ioSz = alignedChunk;
+                if (ioSz > remExt) ioSz = (remExt / bytesPerSector) * bytesPerSector;
+                if (ioSz == 0) break;
+
+                readOps.push_back(MftReadOp{
+                    diskBase + offInExt,
+                    extStartByte + offInExt,
+                    static_cast<DWORD>(ioSz),
+                    static_cast<DWORD>(validLim)
+                });
+                offInExt += want;
+                bytesRemaining = (bytesRemaining > want) ? (bytesRemaining - want) : 0;
+            }
+        }
+
+        if (useAsyncOverlapped && !readOps.empty()) {
+            // Double-buffered async OVERLAPPED DMA producer: keeps 2 x 4 MB reads in flight simultaneously across extents!
+            constexpr size_t kMaxInFlight = 2;
+            struct InFlight {
+                bool       active        = false;
+                bool       completedSync = false;
+                DWORD      syncBytes     = 0;
+                ChunkSlot  slot;
+                MftReadOp  op{};
+                OVERLAPPED ov{};
+                HANDLE     hEvent        = nullptr;
+            };
+            InFlight ring[kMaxInFlight]{};
+            for (size_t i = 0; i < kMaxInFlight; ++i) {
+                ring[i].hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
             }
 
-            uint64_t curVcnOffset = extStartByte;
-            uint64_t leftInExt = toProcess;
-            while (leftInExt > 0 && !g_cancelRequested.load(std::memory_order_relaxed)) {
+            size_t nextOp = 0;
+            size_t head   = 0;
+            size_t tail   = 0;
+            size_t activeCount = 0;
+
+            enum class SubmitStatus { Submitted, FailedContinue, Stop };
+
+            auto submitOne = [&]() -> SubmitStatus {
+                if (nextOp >= readOps.size() || activeCount >= kMaxInFlight) return SubmitStatus::Stop;
+                if (g_cancelRequested.load(std::memory_order_relaxed)) {
+                    telemetry.wasCancelled.store(true, std::memory_order_relaxed);
+                    return SubmitStatus::Stop;
+                }
+
                 ChunkSlot slot;
                 {
                     std::unique_lock<std::mutex> lk(pipeMtx);
@@ -1136,30 +1291,138 @@ public:
                     freeSlots.pop_front();
                 }
 
-                DWORD wantBytes = static_cast<DWORD>((std::min)(static_cast<uint64_t>(alignedChunk), leftInExt));
-                wantBytes = static_cast<DWORD>((wantBytes / recSize) * recSize);
-                if (wantBytes == 0) {
+                InFlight& inf = ring[tail];
+                inf.op = readOps[nextOp++];
+                inf.slot = std::move(slot);
+                inf.ov = OVERLAPPED{};
+                inf.ov.Offset     = static_cast<DWORD>(inf.op.diskOffset & 0xFFFFFFFFULL);
+                inf.ov.OffsetHigh = static_cast<DWORD>(inf.op.diskOffset >> 32);
+                inf.ov.hEvent     = inf.hEvent;
+                inf.completedSync = false;
+                inf.syncBytes     = 0;
+                if (inf.hEvent) ResetEvent(inf.hEvent);
+
+                DWORD got = 0;
+                BOOL ok = ReadFile(hVolRead, inf.slot.data.data(), inf.op.ioBytes, &got, &inf.ov);
+                if (ok) {
+                    inf.completedSync = true;
+                    inf.syncBytes = got;
+                    inf.active = true;
+                    tail = (tail + 1) % kMaxInFlight;
+                    ++activeCount;
+                    return SubmitStatus::Submitted;
+                }
+                DWORD err = GetLastError();
+                if (err == ERROR_IO_PENDING) {
+                    inf.active = true;
+                    tail = (tail + 1) % kMaxInFlight;
+                    ++activeCount;
+                    return SubmitStatus::Submitted;
+                }
+                // Single bad readOp: record access error and continue to remaining extents instead of aborting whole-disk scan
+                telemetry.accessErrors.fetch_add(1, std::memory_order_relaxed);
+                {
                     std::lock_guard<std::mutex> lk(pipeMtx);
-                    freeSlots.push_back(std::move(slot));
-                    break;
+                    freeSlots.push_back(std::move(inf.slot));
+                }
+                cvFree.notify_one();
+                return SubmitStatus::FailedContinue;
+            };
+
+            while ((nextOp < readOps.size() && !g_cancelRequested.load(std::memory_order_relaxed)) || activeCount > 0) {
+                while (activeCount < kMaxInFlight && nextOp < readOps.size() &&
+                       !g_cancelRequested.load(std::memory_order_relaxed)) {
+                    SubmitStatus st = submitOne();
+                    if (st == SubmitStatus::Stop) break;
+                    // On FailedContinue, loop advances to the next readOp without aborting remaining extents
+                }
+                if (activeCount == 0) {
+                    if (nextOp >= readOps.size() || g_cancelRequested.load(std::memory_order_relaxed)) {
+                        break;
+                    }
+                    continue;
                 }
 
+                InFlight& inf = ring[head];
                 DWORD bytesRead = 0;
-                if (!ReadFile(hVol, slot.data.data(), wantBytes, &bytesRead, nullptr) || bytesRead == 0) {
+                bool readOk = false;
+                if (inf.completedSync) {
+                    bytesRead = inf.syncBytes;
+                    readOk = (bytesRead > 0);
+                } else {
+                    while (true) {
+                        DWORD wr = inf.hEvent ? WaitForSingleObject(inf.hEvent, 50) : WAIT_OBJECT_0;
+                        if (wr == WAIT_OBJECT_0) {
+                            readOk = (GetOverlappedResult(hVolRead, &inf.ov, &bytesRead, TRUE) != 0 && bytesRead > 0);
+                            break;
+                        }
+                        if (g_cancelRequested.load(std::memory_order_relaxed)) {
+                            telemetry.wasCancelled.store(true, std::memory_order_relaxed);
+                            CancelIoEx(hVolRead, &inf.ov);
+                            GetOverlappedResult(hVolRead, &inf.ov, &bytesRead, TRUE);
+                            readOk = false;
+                            break;
+                        }
+                    }
+                }
+
+                inf.active = false;
+                head = (head + 1) % kMaxInFlight;
+                --activeCount;
+
+                if (readOk) {
+                    size_t clamped = static_cast<size_t>((std::min)(bytesRead, inf.op.validLimit));
+                    inf.slot.validBytes = (clamped / recSize) * recSize;
+                    inf.slot.startFrn   = inf.op.vcnOffset / recSize;
+                    recordsRead.fetch_add(inf.slot.validBytes / recSize, std::memory_order_relaxed);
+                    {
+                        std::lock_guard<std::mutex> lk(pipeMtx);
+                        readySlots.push_back(std::move(inf.slot));
+                    }
+                    cvReady.notify_one();
+                } else {
+                    if (!g_cancelRequested.load(std::memory_order_relaxed)) {
+                        telemetry.accessErrors.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    {
+                        std::lock_guard<std::mutex> lk(pipeMtx);
+                        freeSlots.push_back(std::move(inf.slot));
+                    }
+                    cvFree.notify_one();
+                }
+            }
+
+            for (size_t i = 0; i < kMaxInFlight; ++i) {
+                if (ring[i].hEvent) CloseHandle(ring[i].hEvent);
+            }
+        } else {
+            // Synchronous sequential fallback if overlapped volume handle could not be opened
+            for (const auto& op : readOps) {
+                if (g_cancelRequested.load(std::memory_order_relaxed)) {
+                    telemetry.wasCancelled.store(true, std::memory_order_relaxed);
+                    break;
+                }
+                ChunkSlot slot;
+                {
+                    std::unique_lock<std::mutex> lk(pipeMtx);
+                    cvFree.wait(lk, [&]() { return !freeSlots.empty(); });
+                    slot = std::move(freeSlots.front());
+                    freeSlots.pop_front();
+                }
+                LARGE_INTEGER seekPos{};
+                seekPos.QuadPart = static_cast<LONGLONG>(op.diskOffset);
+                DWORD bytesRead = 0;
+                if (!SetFilePointerEx(hVol, seekPos, nullptr, FILE_BEGIN) ||
+                    !ReadFile(hVol, slot.data.data(), op.ioBytes, &bytesRead, nullptr) || bytesRead == 0) {
                     telemetry.accessErrors.fetch_add(1, std::memory_order_relaxed);
                     std::lock_guard<std::mutex> lk(pipeMtx);
                     freeSlots.push_back(std::move(slot));
-                    break;
+                    continue;
                 }
-
-                slot.validBytes = (bytesRead / recSize) * recSize;
-                slot.startFrn   = curVcnOffset / recSize;
-                curVcnOffset   += bytesRead;
-                leftInExt      -= bytesRead;
-                if (bytesRemaining > bytesRead) bytesRemaining -= bytesRead;
-                else bytesRemaining = 0;
+                size_t clamped = static_cast<size_t>((std::min)(bytesRead, op.validLimit));
+                slot.validBytes = (clamped / recSize) * recSize;
+                slot.startFrn   = op.vcnOffset / recSize;
                 recordsRead.fetch_add(slot.validBytes / recSize, std::memory_order_relaxed);
-
                 {
                     std::lock_guard<std::mutex> lk(pipeMtx);
                     readySlots.push_back(std::move(slot));
@@ -1174,6 +1437,7 @@ public:
         }
         cvReady.notify_all();
         for (auto& t : parsers) t.join();
+        if (hVolRead != INVALID_HANDLE_VALUE) CloseHandle(hVolRead);
         CloseHandle(hVol);
 
         if (isInteractive && ticker.joinable()) {

@@ -152,27 +152,31 @@ allocsight <commande> [chemin] [options]
 | :--- | :--- |
 | `drives` | Énumère tous les volumes logiques montés avec type de FS, taille de cluster, capacité et taux d'occupation. |
 | `tree <chemin>` | Affiche un arbre hiérarchique proportionnel trié par allocation physique de clusters. |
-| `top <chemin>` | Liste les Top-N fichiers et/ou répertoires les plus volumineux du sous-arbre analysé. |
-| `categories <chemin>` | Agrège l'espace physique et logique par catégories de fichiers (IA/développement) et extensions. |
-| `analyze <chemin>` | Exécute le diagnostic heuristique de nettoyage (`[SAFE]` / `[REVIEW]` / `[PROTECTED]`) en console ou JSON. |
-| `report <chemin>` | Génère un rapport Markdown complet avec des liens `file:///` cliquables. |
+| `audit <chemin>` | **Recommandé pour l'IA** : Bilan complet en un seul passage sans troncature (`volume`, `tree`, catégories/extensions, fichiers/dossiers lourds, diagnostic 3 niveaux, `osManagedPaths`, `topUnclassifiedDirs`, `aiGuidance` intégré et `telemetry`). |
+| `dump <chemin>` | Exporte en flux NDJSON/JSONL 100 % des fichiers et dossiers scannés sans troncature (mémoire O(1)). |
+| `top <chemin>` | Liste les fichiers et/ou répertoires les plus volumineux (sans troncature avec `-m` ou `-n 0`). |
+| `categories <chemin>` | Agrège l'espace physique et logique sur toutes les catégories (IA/développement) et extensions. |
+| `analyze <chemin>` | Exécute le diagnostic complet sans troncature (`[SAFE]` / `[REVIEW]` / `[PROTECTED]` + `osManagedPaths` + `topUnclassifiedDirs` + `aiGuidance`). |
+| `report <chemin>` | Génère un rapport Markdown complet avec liens `file:///` cliquables et guide de sécurité IA. |
 
 ### Options
 
 | Option | Argument | Défaut | Description |
 | :--- | :--- | :--- | :--- |
 | `-f`, `--filter` | `<expr>` | *(aucun)* | Applique des prédicats de filtrage séparés par des points-virgules avant l'agrégation. |
-| `-d`, `--depth` | `<int>` | `2` | Profondeur maximale affichée en mode `tree` (`-1` = illimitée) sans tronquer le calcul réel. |
+| `-d`, `--depth` | `<int>` | `2` PC / `4` Mobile (`3` pour `audit`) | Profondeur maximale affichée (`-1` = illimitée) sans tronquer le calcul réel. |
 | `--scan-depth` | `<int>` | `-1` | Limite explicitement la profondeur de parcours lors du scan (utile pour MTP lent). |
-| `-n`, `--top` | `<int>` | `20` | Nombre maximal d'entrées affichées par niveau ou tableau. |
+| `-n`, `--top` | `<int>` | `0` (illimité) | Limite d'entrées par niveau/liste (`0` = illimité par défaut pour `audit`/`analyze`/`tree`/`categories`/`report`/`dump` ; `100` pour `top` seul sans `-m`). |
 | `-m`, `--min-size` | `<size>` | `0` | Taille minimale allouée pour afficher une entrée (ex. `50mb`, `1gb`). |
 | `-t`, `--threads` | `<int>` | `auto` | Nombre de threads de travail `1..256` (par défaut : concurrence matérielle bornée à `8..16`). |
 | `-o`, `--output` | `<file>` | `stdout` | Écrit la sortie directement dans le fichier spécifié (UTF-8). |
-| `--files` | *(aucun)* | `false` | Restreint la sortie de `top` ou `tree` aux fichiers réguliers uniquement. |
-| `--folders` | *(aucun)* | `false` | Restreint la sortie de `top` ou `tree` aux répertoires uniquement. |
+| `--files` | *(aucun)* | `false` | Restreint la sortie de `top`, `tree` ou `dump` aux fichiers réguliers uniquement. |
+| `--folders` | *(aucun)* | `false` | Restreint la sortie de `top`, `tree` ou `dump` aux répertoires uniquement. |
 | `--ads` | *(aucun)* | `false` | Inspecte les flux de données alternatifs NTFS via `FindFirstStreamW` ou `$MFT`. |
-| `--hardlinks` | *(aucun)* | `false` | Déduplique les liens matériels NTFS sans aucun appel supplémentaire `CreateFileW`. |
+| `--hardlinks` | *(aucun)* | `false` | Déduplique les liens matériels NTFS avec élagage sélectif par sous-arbre. |
 | `--logical` | *(aucun)* | `false` | Trie et affiche selon la taille logique au lieu de la taille allouée en clusters. |
+| `--no-cache` | *(aucun)* | `false` | Contourne le cache instantané local 180 s (ADB/MTP) et force une analyse en direct. |
+| `--direct-io` | *(aucun)* | `false` | Active `FILE_FLAG_NO_BUFFERING` pour les lectures DMA `$MFT` afin de préserver le cache de pages OS. |
 | `--non-admin` | *(aucun)* | `auto` | Force le moteur standard sans Administrateur `win32-nt` (zéro UAC). |
 | `--admin`, `--mft` | *(aucun)* | `auto` | Force le moteur DMA `$MFT` NTFS brut ; déclenche l'invite UAC officielle si non élevé. |
 | `--no-elevate` | *(aucun)* | `false` | Échoue immédiatement avec JSON `requiresAdmin: true` sans ouvrir d'invite UAC (CI sans écran). |
@@ -271,7 +275,7 @@ Les expressions de filtre (`-f "<expr>"`) sont composées d'une ou plusieurs cla
 
 ## Intégration Agents IA et JSON
 
-L'ajout de `-j` / `--json` à n'importe quelle commande produit un flux JSON UTF-8 strictement échappé sur `stdout` incluant `path`, `fileUri`, `protectedPaths`, `telemetry` (`version`, `scanMode`, `isAdmin`, `elapsedMs`, `filesCount`, `dirsCount`, `accessErrors`, `hardLinksDeduped`, `wasCancelled`) et des erreurs JSON `{"error": "..."}`. Consultez [`SKILL.md`](../../SKILL.md) et [`CHANGELOG.md`](../../CHANGELOG.md).
+L'ajout de `-j` / `--json` (ou `audit -j` / `dump`) produit un flux JSON UTF-8 complet sans troncature incluant `aiGuidance` intégré (zones à haut risque et règles de sécurité), `osManagedPaths`, `topUnclassifiedDirs`, `protectedPaths`, `telemetry` complète (`inaccessiblePaths`, `reparsePoints`, `cloudPlaceholdersCount`, `ntfsMetadataBytes`) et des erreurs JSON `{"error": "..."}`. Consultez [`SKILL.md`](../../SKILL.md) et [`CHANGELOG.md`](../../CHANGELOG.md).
 
 ---
 

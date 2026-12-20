@@ -30,6 +30,7 @@
 #include <thread>
 #include <mutex>
 #include <atomic>
+#include <ctime>
 #include <io.h>
 
 #include "alloc_types.hpp"
@@ -47,28 +48,35 @@ struct AdbExecResult {
 struct AdbAppInfo {
     std::string packageName;
     std::string friendlyName;
-    int64_t codeBytes  = 0;
-    int64_t dataBytes  = 0;
-    int64_t cacheBytes = 0;
+    int64_t codeBytes     = 0;
+    int64_t dataBytes     = 0;
+    int64_t cacheBytes    = 0;
+    int64_t origDataBytes = 0; // Combined data before cross-partition /sdcard/Android/data deduction
 
     int64_t totalBytes() const { return codeBytes + dataBytes + cacheBytes; }
 };
 
 struct AdbDiskStats {
-    int64_t dataFreeBytes   = 0;
-    int64_t dataTotalBytes  = 0;
-    int64_t appCodeBytes    = 0;
-    int64_t appDataBytes    = 0;
-    int64_t appCacheBytes   = 0;
-    int64_t photosBytes     = 0;
-    int64_t videosBytes     = 0;
-    int64_t audioBytes      = 0;
-    int64_t downloadsBytes  = 0;
-    int64_t systemBytes     = 0;
-    int64_t otherBytes      = 0;
+    int64_t dataFreeBytes        = 0;
+    int64_t dataTotalBytes       = 0;
+    int64_t dfFreeBytes          = -1; // Live `df -k /data` Available bytes (used for apples-to-apples cache validation)
+    int64_t appCodeBytes         = 0;
+    int64_t appDataBytes         = 0;
+    int64_t appCacheBytes        = 0;
+    int64_t photosBytes          = 0;
+    int64_t videosBytes          = 0;
+    int64_t audioBytes           = 0;
+    int64_t downloadsBytes       = 0;
+    int64_t systemBytes          = 0;
+    int64_t otherBytes           = 0;
+    int64_t deviceEpochSec       = 0;
+    int64_t cacheMtimeEpochSec   = 0;
+    int64_t diskstatsCacheAgeSec = -1; // -1 = unknown; > 3600 = stale (> 1 hour)
     std::vector<AdbAppInfo> apps;
     std::unordered_set<std::string> installedPackages;
-    bool isValid            = false;
+    std::unordered_set<std::string> userInstalledPackages; // Populated by `pm list packages -3` (uninstallable 3rd-party apps)
+    bool hasUserPackageList      = false;
+    bool isValid                 = false;
 };
 
 struct AdbDeviceInfo {
@@ -445,7 +453,13 @@ public:
             {"com.android.chrome", "Google Chrome"},
             {"moe.shizuku.privileged.api", "Shizuku API"},
             {"com.termux", "Termux 终端"},
-            {"com.larus.nova", "星火认知 (Nova)"},
+            {"com.larus.nova", "豆包 (Doubao)"},
+            {"com.iflytek.spark", "讯飞星火 (iFlytek Spark)"},
+            {"com.iflytek.sparkdesk", "讯飞星火 (iFlytek Spark)"},
+            {"com.ss.android.ugc.aweme.lite", "抖音极速版"},
+            {"com.ss.android.ugc.live", "抖音火山版"},
+            {"com.bytedance.live", "直播伴侣"},
+            {"com.kuaishou.nebula", "快手极速版"},
             {"com.microsoft.office.outlook", "Microsoft Outlook"},
             {"cn.wps.moffice_eng", "WPS Office"},
             {"com.unionpay", "云闪付 (UnionPay)"},
@@ -567,6 +581,17 @@ public:
         return dir + L"\\.adb_sdcard_" + tag + L".log";
     }
 
+    static int64_t getSnapshotAgeSeconds(const std::wstring& path) {
+        if (path.empty()) return -1;
+        WIN32_FILE_ATTRIBUTE_DATA fad{};
+        if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad)) return -1;
+        if (fad.nFileSizeHigh == 0 && fad.nFileSizeLow == 0) return -1;
+        uint64_t nowT = fileTimeToTicks(nowFileTime());
+        uint64_t modT = fileTimeToTicks(fad.ftLastWriteTime);
+        if (nowT < modT) return 0;
+        return static_cast<int64_t>((nowT - modT) / 10000000ULL);
+    }
+
     static std::string loadSnapshot(const std::wstring& path) {
         if (path.empty() || GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) return {};
         std::ifstream in(path.c_str(), std::ios::binary);
@@ -577,10 +602,126 @@ public:
     static void saveSnapshot(const std::wstring& path, const std::string& content) {
         if (path.empty() || content.empty()) return;
         std::ofstream out(path.c_str(), std::ios::binary | std::ios::trunc);
-        if (out) out << content;
+        if (out) {
+            out.write(content.data(), static_cast<std::streamsize>(content.size()));
+            out.flush();
+        }
     }
 
-    // Parse compound (df -k + dumpsys diskstats) output safely; never throws on malformed OEM formats
+    // Pure integer UTC civil date -> Unix epoch seconds (timezone-independent; avoids host-TZ std::mktime bias)
+    static int64_t utcDateTimeToEpoch(int64_t y, int64_t mo, int64_t d, int64_t hh = 0, int64_t mm = 0, int64_t ss = 0) noexcept {
+        if (y < 1970 || mo < 1 || mo > 12 || d < 1 || d > 31) return 0;
+        if (hh < 0 || hh > 23 || mm < 0 || mm > 59 || ss < 0 || ss > 60) return 0;
+        int64_t yr = y - (mo <= 2 ? 1 : 0);
+        int64_t era = (yr >= 0 ? yr : yr - 399) / 400;
+        int64_t yoe = yr - era * 400;                                      // [0, 399]
+        int64_t doy = (153 * (mo + (mo > 2 ? -3 : 9)) + 2) / 5 + d - 1;    // [0, 365]
+        int64_t doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;               // [0, 146096]
+        int64_t days = era * 146097 + doe - 719468;                        // Days since 1970-01-01
+        if (days < 0) return 0;
+        return days * 86400LL + hh * 3600LL + mm * 60LL + ss;
+    }
+
+    static int64_t parseIsoDateTimeFallback(const std::string& line, int64_t refEpochSec = 0) {
+        std::string_view sv(line);
+
+        // 1. ISO format: "YYYY-MM-DD HH:MM" or "YYYY-MM-DD HH:MM:SS" (from `TZ=UTC ls -l` / `--full-time`)
+        for (size_t i = 0; i + 16 <= sv.size(); ++i) {
+            if (sv[i + 4] == '-' && sv[i + 7] == '-' && (sv[i + 10] == ' ' || sv[i + 10] == 'T') && sv[i + 13] == ':') {
+                int64_t y = 0, mo = 0, d = 0, hh = 0, mm = 0, ss = 0;
+                if (parseInt64Safe(sv.substr(i, 4), y) && parseInt64Safe(sv.substr(i + 5, 2), mo) &&
+                    parseInt64Safe(sv.substr(i + 8, 2), d) && parseInt64Safe(sv.substr(i + 11, 2), hh) &&
+                    parseInt64Safe(sv.substr(i + 14, 2), mm) && y >= 2018 && mo >= 1 && mo <= 12 && d >= 1 && d <= 31) {
+                    if (i + 19 <= sv.size() && sv[i + 16] == ':') {
+                        parseInt64Safe(sv.substr(i + 17, 2), ss);
+                    }
+                    int64_t ep = utcDateTimeToEpoch(y, mo, d, hh, mm, ss);
+                    if (ep > 1500000000LL) return ep;
+                }
+            }
+        }
+
+        // 2. Date-only ISO format: "YYYY-MM-DD" (old file > 6 months without HH:MM)
+        for (size_t i = 0; i + 10 <= sv.size(); ++i) {
+            if (sv[i + 4] == '-' && sv[i + 7] == '-') {
+                int64_t y = 0, mo = 0, d = 0;
+                if (parseInt64Safe(sv.substr(i, 4), y) && parseInt64Safe(sv.substr(i + 5, 2), mo) &&
+                    parseInt64Safe(sv.substr(i + 8, 2), d) && y >= 2018 && mo >= 1 && mo <= 12 && d >= 1 && d <= 31) {
+                    int64_t ep = utcDateTimeToEpoch(y, mo, d, 0, 0, 0);
+                    if (ep > 1500000000LL) return ep;
+                }
+            }
+        }
+
+        // 3. Classic POSIX `ls -l` format: "Mon DD YYYY" or "Mon DD HH:MM"
+        static const char* kMonths[12] = {"Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"};
+        std::istringstream iss(line);
+        std::vector<std::string> toks;
+        std::string tok;
+        while (iss >> tok) toks.push_back(tok);
+        for (size_t i = 0; i + 2 < toks.size(); ++i) {
+            int mo = 0;
+            for (int m = 0; m < 12; ++m) {
+                if (toks[i] == kMonths[m]) { mo = m + 1; break; }
+            }
+            if (mo == 0) continue;
+            int64_t d = 0;
+            if (!parseInt64Safe(toks[i + 1], d) || d < 1 || d > 31) continue;
+            const std::string& third = toks[i + 2];
+            if (third.size() == 4) {
+                int64_t y = 0;
+                if (parseInt64Safe(third, y) && y >= 2018 && y <= 2100) {
+                    int64_t ep = utcDateTimeToEpoch(y, mo, d, 0, 0, 0);
+                    if (ep > 1500000000LL) return ep;
+                }
+            } else if (third.size() == 5 && third[2] == ':') {
+                int64_t hh = 0, mm = 0;
+                if (parseInt64Safe(std::string_view(third).substr(0, 2), hh) &&
+                    parseInt64Safe(std::string_view(third).substr(3, 2), mm)) {
+                    int64_t ref = (refEpochSec > 1500000000LL) ? refEpochSec : static_cast<int64_t>(std::time(nullptr));
+                    int64_t approxYear = 1970 + ref / 31556952LL;
+                    int64_t ep = utcDateTimeToEpoch(approxYear, mo, d, hh, mm, 0);
+                    if (ep > ref + 86400LL) {
+                        ep = utcDateTimeToEpoch(approxYear - 1, mo, d, hh, mm, 0);
+                    }
+                    if (ep > 1500000000LL) return ep;
+                }
+            }
+        }
+        return 0;
+    }
+
+    // Parse live `df -k /data` Available (and optional Total) bytes
+    static bool parseDfAvailableBytes(const std::string& dfText, int64_t& outAvailBytes, int64_t* outTotalBytes = nullptr) {
+        std::istringstream iss(dfText);
+        std::string line;
+        int64_t foundAvail = -1;
+        int64_t foundTotal = 0;
+        while (std::getline(iss, line)) {
+            while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+            if (line.empty() || line.rfind("Filesystem", 0) == 0) continue;
+            std::istringstream dls(line);
+            std::string fs, totS, usedS, availS, pctS, mountS;
+            if (dls >> fs >> totS >> usedS >> availS >> pctS >> mountS) {
+                int64_t tKb = 0, aKb = 0;
+                if (parseInt64Safe(totS, tKb) && parseInt64Safe(availS, aKb) && tKb > 0 && aKb >= 0) {
+                    if (mountS == "/data" || foundAvail < 0) {
+                        foundTotal = tKb * 1024LL;
+                        foundAvail = aKb * 1024LL;
+                        if (mountS == "/data") break;
+                    }
+                }
+            }
+        }
+        if (foundAvail >= 0) {
+            outAvailBytes = foundAvail;
+            if (outTotalBytes) *outTotalBytes = foundTotal;
+            return true;
+        }
+        return false;
+    }
+
+    // Parse compound (df -k + cache timestamp + dumpsys diskstats + pm list packages + pm list packages -3) output safely
     static AdbDiskStats parseDiskStats(const std::string& text) {
         AdbDiskStats res;
         std::istringstream stream(text);
@@ -600,21 +741,46 @@ public:
         };
 
         int64_t dfTotalBytes = 0;
-        int64_t dfFreeBytes  = 0;
-        enum class Section { Df, DiskStats, Packages };
-        Section section = (text.find("__ALLOCSIGHT_DISKSTATS__") == std::string::npos)
+        int64_t dfFreeBytes  = -1;
+        enum class Section { Df, CacheTs, DiskStats, Packages, UserPackages };
+        Section section = (text.find("__ALLOCSIGHT_DISKSTATS__") == std::string::npos &&
+                           text.find("__ALLOCSIGHT_CACHE_TS__") == std::string::npos)
             ? Section::DiskStats : Section::Df;
 
         while (std::getline(stream, line)) {
             while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
             if (line.empty()) continue;
 
+            if (line == "__ALLOCSIGHT_CACHE_TS__") {
+                section = Section::CacheTs;
+                continue;
+            }
             if (line == "__ALLOCSIGHT_DISKSTATS__") {
                 section = Section::DiskStats;
                 continue;
             }
             if (line == "__ALLOCSIGHT_PACKAGES__") {
                 section = Section::Packages;
+                continue;
+            }
+            if (line == "__ALLOCSIGHT_USER_PACKAGES__") {
+                section = Section::UserPackages;
+                res.hasUserPackageList = true;
+                continue;
+            }
+
+            if (section == Section::CacheTs) {
+                int64_t ep = 0;
+                if (parseInt64Safe(line, ep) && ep > 1500000000LL) {
+                    if (res.deviceEpochSec == 0) {
+                        res.deviceEpochSec = ep;
+                    } else if (res.cacheMtimeEpochSec == 0) {
+                        res.cacheMtimeEpochSec = ep;
+                    }
+                } else if (res.cacheMtimeEpochSec == 0) {
+                    int64_t parsed = parseIsoDateTimeFallback(line, res.deviceEpochSec);
+                    if (parsed > 1500000000LL) res.cacheMtimeEpochSec = parsed;
+                }
                 continue;
             }
 
@@ -626,6 +792,17 @@ public:
                 continue;
             }
 
+            if (section == Section::UserPackages) {
+                if (line.rfind("package:", 0) == 0) {
+                    std::string pkg = trimWhitespace(line.substr(8));
+                    if (!pkg.empty()) {
+                        res.userInstalledPackages.insert(pkg);
+                        res.installedPackages.insert(std::move(pkg));
+                    }
+                }
+                continue;
+            }
+
             if (section == Section::Df) {
                 // Parse `df -k /data /storage/emulated/0` rows: <fs> <1K-blocks> <Used> <Available> <Use%> <Mounted on>
                 if (line.rfind("Filesystem", 0) == 0) continue;
@@ -633,7 +810,7 @@ public:
                 std::string fs, totS, usedS, availS, pctS, mountS;
                 if (dls >> fs >> totS >> usedS >> availS >> pctS >> mountS) {
                     int64_t tKb = 0, aKb = 0;
-                    if (parseInt64Safe(totS, tKb) && parseInt64Safe(availS, aKb) && tKb > 0) {
+                    if (parseInt64Safe(totS, tKb) && parseInt64Safe(availS, aKb) && tKb > 0 && aKb >= 0) {
                         if (mountS == "/data" || dfTotalBytes == 0) {
                             dfTotalBytes = tKb * 1024LL;
                             dfFreeBytes  = aKb * 1024LL;
@@ -683,10 +860,19 @@ public:
             }
         }
 
+        if (dfFreeBytes >= 0) {
+            res.dfFreeBytes = dfFreeBytes;
+        }
         // Fallback to df -k if OEM dumpsys diskstats omitted Data-Free line
         if (res.dataTotalBytes <= 0 && dfTotalBytes > 0) {
             res.dataTotalBytes = dfTotalBytes;
-            res.dataFreeBytes  = dfFreeBytes;
+            res.dataFreeBytes  = (dfFreeBytes >= 0) ? dfFreeBytes : 0;
+        }
+
+        // Compute diskstats_cache.json staleness age when device & cache timestamps were readable
+        if (res.deviceEpochSec > 0 && res.cacheMtimeEpochSec > 0) {
+            res.diskstatsCacheAgeSec = (res.deviceEpochSec >= res.cacheMtimeEpochSec)
+                ? (res.deviceEpochSec - res.cacheMtimeEpochSec) : 0;
         }
 
         size_t count = pkgNames.size();
@@ -696,7 +882,10 @@ public:
             app.packageName = pkgNames[i];
             app.friendlyName = resolveFriendlyName(app.packageName);
             if (i < appSizes.size()) app.codeBytes = appSizes[i];
-            if (i < appDataSizes.size()) app.dataBytes = appDataSizes[i];
+            if (i < appDataSizes.size()) {
+                app.dataBytes = appDataSizes[i];
+                app.origDataBytes = appDataSizes[i];
+            }
             if (i < cacheSizes.size()) app.cacheBytes = cacheSizes[i];
             res.installedPackages.insert(app.packageName);
             res.apps.push_back(std::move(app));
@@ -711,8 +900,14 @@ public:
     static std::wstring buildDiskStatsCommand(const std::wstring& serialArg) {
         return serialArg +
             L" shell \"df -k /data /storage/emulated/0 2>/dev/null; "
+            L"echo __ALLOCSIGHT_CACHE_TS__; date +%s 2>/dev/null; "
+            L"stat -c %Y /data/system/diskstats_cache.json 2>/dev/null || "
+            L"toybox stat -c %Y /data/system/diskstats_cache.json 2>/dev/null || "
+            L"TZ=UTC ls -l --full-time /data/system/diskstats_cache.json 2>/dev/null || "
+            L"TZ=UTC ls -l /data/system/diskstats_cache.json 2>/dev/null; "
             L"echo __ALLOCSIGHT_DISKSTATS__; dumpsys diskstats 2>/dev/null; "
-            L"echo __ALLOCSIGHT_PACKAGES__; pm list packages 2>/dev/null\"";
+            L"echo __ALLOCSIGHT_PACKAGES__; pm list packages 2>/dev/null; "
+            L"echo __ALLOCSIGHT_USER_PACKAGES__; pm list packages -3 2>/dev/null\"";
     }
 
     // Enumerate connected ADB devices; pass fetchDiskStats=false when caller will query only one target device
@@ -892,7 +1087,7 @@ public:
     {
         if (listing.empty() || !mountNode) return 0;
 
-        enum class ListingMode { StatPipe, FindPrintf, DuFallback };
+        enum class ListingMode { StatPipe, FindPrintf4, FindPrintf, DuFallback };
         ListingMode listMode = ListingMode::StatPipe;
         std::unordered_map<std::string, FsNode*> dirCache;
         dirCache.reserve(1024);
@@ -995,13 +1190,24 @@ public:
             pos = (nl == std::string::npos) ? totalLen : (nl + 1);
 
             if (line.empty()) continue;
+            if (line == "__ALLOCSIGHT_PRINTF4__") {
+                listMode = ListingMode::FindPrintf4;
+                continue;
+            }
             if (line == "__ALLOCSIGHT_PRINTF__") {
                 listMode = ListingMode::FindPrintf;
+                continue;
+            }
+            if (line == "__ALLOCSIGHT_STATPIPE__") {
+                listMode = ListingMode::StatPipe;
                 continue;
             }
             if (line == "__ALLOCSIGHT_DU_FALLBACK__") {
                 listMode = ListingMode::DuFallback;
                 continue;
+            }
+            if (line.rfind("__ALLOCSIGHT_EXT_BEGIN__:", 0) == 0) {
+                break; // End of this section when called on primary prefix directly
             }
             if (line.rfind("* daemon", 0) == 0 || line.rfind("List of", 0) == 0) continue;
 
@@ -1010,7 +1216,26 @@ public:
             int64_t mtimeEpoch = 0;
             std::string_view rawPath;
 
-            if (listMode == ListingMode::FindPrintf) {
+            if (listMode == ListingMode::FindPrintf4) {
+                // Format from single-process `find -printf '%s|%k|%T@|%p\n'`: bytes|1k_blocks|epoch.nsec|path
+                // Captures true physical allocation on F2FS transparent compression & sparse SQLite databases!
+                size_t p1 = line.find('|');
+                if (p1 == std::string_view::npos) continue;
+                size_t p2 = line.find('|', p1 + 1);
+                if (p2 == std::string_view::npos) continue;
+                size_t p3 = line.find('|', p2 + 1);
+                if (p3 == std::string_view::npos) continue;
+
+                if (!parseInt64Safe(line.substr(0, p1), logicalSz) || logicalSz < 0) continue;
+                int64_t blocks1k = -1;
+                bool hasBlocks = parseInt64Safe(line.substr(p1 + 1, p2 - p1 - 1), blocks1k) && blocks1k >= 0;
+                std::string_view tsSv = line.substr(p2 + 1, p3 - p2 - 1);
+                size_t dot = tsSv.find('.');
+                if (dot != std::string_view::npos) tsSv = tsSv.substr(0, dot);
+                parseInt64Safe(tsSv, mtimeEpoch);
+                rawPath = line.substr(p3 + 1);
+                allocSz = hasBlocks ? (blocks1k * 1024LL) : ((logicalSz > 0) ? ((logicalSz + 4095LL) & ~4095LL) : 0);
+            } else if (listMode == ListingMode::FindPrintf) {
                 // Format from single-process `find -printf '%s|%T@|%p\n'`: bytes|epoch.nsec|path
                 size_t p1 = line.find('|');
                 if (p1 == std::string_view::npos) continue;
@@ -1132,24 +1357,77 @@ public:
         }
     }
 
+    struct ExtraListingSection {
+        std::string mountPath;
+        std::string body;
+    };
+
+    // Split a multi-volume ADB listing into primary /sdcard body + optional extra mounts (/data/local/tmp, /storage/<UUID>)
+    static void splitExtraListingSections(
+        const std::string& fullListing,
+        std::string& outPrimary,
+        std::vector<ExtraListingSection>& outExtras)
+    {
+        outPrimary.clear();
+        outExtras.clear();
+        static constexpr std::string_view kMarker = "__ALLOCSIGHT_EXT_BEGIN__:";
+        size_t firstPos = fullListing.find(kMarker);
+        if (firstPos == std::string::npos) {
+            outPrimary = fullListing;
+            return;
+        }
+        outPrimary = fullListing.substr(0, firstPos);
+
+        size_t cur = firstPos;
+        while (cur != std::string::npos && cur < fullListing.size()) {
+            size_t nl = fullListing.find('\n', cur);
+            size_t hdrEnd = (nl == std::string::npos) ? fullListing.size() : nl;
+            std::string mountPath = fullListing.substr(cur + kMarker.size(), hdrEnd - (cur + kMarker.size()));
+            while (!mountPath.empty() && (mountPath.back() == '\r' || mountPath.back() == ' ')) mountPath.pop_back();
+            size_t bodyStart = (nl == std::string::npos) ? fullListing.size() : (nl + 1);
+            size_t nextMarker = fullListing.find(kMarker, bodyStart);
+            std::string body = (nextMarker == std::string::npos)
+                ? fullListing.substr(bodyStart)
+                : fullListing.substr(bodyStart, nextMarker - bodyStart);
+            if (!mountPath.empty() && !body.empty()) {
+                outExtras.push_back(ExtraListingSection{std::move(mountPath), std::move(body)});
+            }
+            cur = nextMarker;
+        }
+    }
+
     static std::wstring buildSdcardScanCommand(const std::wstring& serialArg, const std::string& subPath, int maxScanDepth) {
         std::string depthArg = (maxScanDepth >= 0) ? (" -maxdepth " + std::to_string(maxScanDepth)) : "";
         std::string duDepthArg = (maxScanDepth >= 0) ? (" -d " + std::to_string(maxScanDepth)) : "";
-        // 3-tier self-probing shell scanner (zero nested double quotes; omits -xdev so Android 11+ FUSE Android/data & obb bind mounts are ALWAYS traversed):
-        //   Tier 1: single-process `find -printf '%s|%T@|%p\n'` (zero stat forks, fastest on Android Toybox/GNU)
+        // 4-tier self-probing shell scanner (zero nested double quotes; omits -xdev so Android 11+ FUSE Android/data & obb bind mounts are ALWAYS traversed):
+        //   Tier 1a: single-process `find -printf '%s|%k|%T@|%p\n'` (zero stat forks + true 1 KB physical blocks %k for F2FS compression/sparse DBs)
+        //   Tier 1b: single-process `find -printf '%s|%T@|%p\n'` (if Toybox find lacks %k)
         //   Tier 2: batched `find -exec stat -c '%s|%b|%Y|%n' {} +`
         //   Tier 3: universal `du -ak` fallback
         std::string body =
-            "T=$(find . -maxdepth 0 -printf '%s|%T@|%p\\n' 2>/dev/null); "
-            "case $T in *\\|*) echo __ALLOCSIGHT_PRINTF__; "
+            "T=$(find . -maxdepth 0 -printf '%s|%k|%T@|%p\\n' 2>/dev/null); "
+            "case $T in [0-9]*\\|[0-9]*\\|[0-9]*\\|*) echo __ALLOCSIGHT_PRINTF4__; "
+            "find ." + depthArg + " -type f -printf '%s|%k|%T@|%p\\n' 2>/dev/null;; "
+            "*) T3=$(find . -maxdepth 0 -printf '%s|%T@|%p\\n' 2>/dev/null); "
+            "case $T3 in [0-9]*\\|[0-9]*\\|*) echo __ALLOCSIGHT_PRINTF__; "
             "find ." + depthArg + " -type f -printf '%s|%T@|%p\\n' 2>/dev/null;; "
             "*) S=$(find . -maxdepth 0 -exec stat -c '%s|%b|%Y|%n' {} + 2>/dev/null); "
-            "case $S in *\\|*) find ." + depthArg + " -type f -exec stat -c '%s|%b|%Y|%n' {} + 2>/dev/null;; "
-            "*) echo __ALLOCSIGHT_DU_FALLBACK__; du -ak" + duDepthArg + " . 2>/dev/null;; esac;; esac";
+            "case $S in *\\|*) echo __ALLOCSIGHT_STATPIPE__; "
+            "find ." + depthArg + " -type f -exec stat -c '%s|%b|%Y|%n' {} + 2>/dev/null;; "
+            "*) echo __ALLOCSIGHT_DU_FALLBACK__; du -ak" + duDepthArg + " . 2>/dev/null;; esac;; esac;; esac";
 
         std::string script;
         if (subPath.empty()) {
-            script = "cd /storage/emulated/0 2>/dev/null || cd /sdcard 2>/dev/null || exit 1; " + body;
+            // Whole-device scan: /sdcard + /data/local/tmp + any mounted external SD / USB OTG storage under /storage/<UUID>
+            script =
+                "f(){ " + body + "; }; "
+                "{ cd /storage/emulated/0 2>/dev/null || cd /sdcard 2>/dev/null; } && f; "
+                "cd /data/local/tmp 2>/dev/null && { echo __ALLOCSIGHT_EXT_BEGIN__:/data/local/tmp; f; }; "
+                "for V in /storage/*; do "
+                "B=${V#/storage/}; "
+                "case $B in emulated|self|enc_emulated|\\*) continue;; esac; "
+                "[ -d $V ] && [ -r $V ] && cd $V 2>/dev/null && { echo __ALLOCSIGHT_EXT_BEGIN__:$V; f; }; "
+                "done";
         } else {
             std::string cleanSub = subPath;
             for (char& c : cleanSub) if (c == '\\') c = '/';
@@ -1340,53 +1618,115 @@ public:
             return FsNodePtr(root, FsNodeDeleter{std::move(rootArena)});
         }
 
-        // 4B. Whole-device scan: run Stream 1 (df + dumpsys diskstats) & Stream 2 (real /sdcard tree) CONCURRENTLY!
+        // 4B. Whole-device scan: reuse fresh (<= 180s) local snapshot cache unless --no-cache is set!
         AdbDiskStats diskStats{};
         std::string sdcardListing;
+        constexpr int64_t kSnapshotCacheTtlSec = 180;
 
         if (targetDev->state == "device") {
-            AdbExecResult dsRes{};
-            AdbExecResult sdRes{};
-            bool isWirelessTcp = (targetDev->serial.find(':') != std::string::npos);
-
-            if (isWirelessTcp) {
-                // Over WiFi/TCP ADB, run lightweight diskstats (~0.25s) before streaming /sdcard to keep wireless adbd rock-solid
-                dsRes = AdbManager::runAdb(AdbManager::buildDiskStatsCommand(serialArg), 25000);
-                if (!g_cancelRequested.load(std::memory_order_relaxed)) {
-                    sdRes = AdbManager::runAdb(buildSdcardScanCommand(serialArg, "", cfg.maxScanDepth), 150000);
+            bool hitCache = false;
+            if (!cfg.noCache && cfg.maxScanDepth < 0) {
+                int64_t snapAge = AdbManager::getSnapshotAgeSeconds(snapPath);
+                int64_t sdAge   = AdbManager::getSnapshotAgeSeconds(sdcardSnapPath);
+                if (snapAge >= 0 && snapAge <= kSnapshotCacheTtlSec &&
+                    sdAge >= 0 && sdAge <= kSnapshotCacheTtlSec) {
+                    std::string cachedDs = AdbManager::loadSnapshot(snapPath);
+                    std::string cachedSd = AdbManager::loadSnapshot(sdcardSnapPath);
+                    if (!cachedDs.empty() && !cachedSd.empty()) {
+                        AdbDiskStats parsed = AdbManager::parseDiskStats(cachedDs);
+                        if (parsed.isValid) {
+                            // Fast ~50 ms live `df -k /data` validation: auto-invalidate cache if Available changed > 4 MB!
+                            bool cacheFreshVsLiveDf = true;
+                            auto dfProbe = AdbManager::runAdb(serialArg + L" shell \"df -k /data 2>/dev/null\"", 3000);
+                            if (dfProbe.cancelled) {
+                                stopTicker();
+                                telemetry.wasCancelled.store(true, std::memory_order_relaxed);
+                                return nullptr;
+                            }
+                            int64_t liveFreeBytes = -1;
+                            int64_t cachedRefFree = (parsed.dfFreeBytes >= 0) ? parsed.dfFreeBytes : parsed.dataFreeBytes;
+                            if (dfProbe.success &&
+                                AdbManager::parseDfAvailableBytes(dfProbe.output, liveFreeBytes) &&
+                                cachedRefFree > 0) {
+                                int64_t delta = (liveFreeBytes >= cachedRefFree)
+                                    ? (liveFreeBytes - cachedRefFree) : (cachedRefFree - liveFreeBytes);
+                                if (delta > 4LL * 1024 * 1024) {
+                                    cacheFreshVsLiveDf = false;
+                                    if (!cfg.quietMode && !isInteractive) {
+                                        std::cerr << "[AllocSight ADB] Live free space changed by " << humanBytes(delta)
+                                                  << " since cached snapshot — bypassing cache for live rescan...\n";
+                                    }
+                                }
+                            }
+                            if (cacheFreshVsLiveDf) {
+                                diskStats = std::move(parsed);
+                                sdcardListing = std::move(cachedSd);
+                                hitCache = true;
+                                int64_t ageSec = (std::max)(snapAge, sdAge);
+                                if (diskStats.diskstatsCacheAgeSec >= 0) {
+                                    diskStats.diskstatsCacheAgeSec += snapAge;
+                                }
+                                telemetry.fromSnapshotCache = true;
+                                telemetry.snapshotCacheAgeSec = ageSec;
+                                telemetry.threadsUsed = 1;
+                                stopTicker();
+                                if (!cfg.quietMode) {
+                                    std::cerr << "[AllocSight ADB] Reused cached snapshot (" << ageSec
+                                              << "s old, TTL=" << kSnapshotCacheTtlSec
+                                              << "s; pass --no-cache to force live rescan).\n";
+                                }
+                            }
+                        }
+                    }
                 }
-                telemetry.threadsUsed = 1;
-            } else {
-                std::thread tDisk([&]() {
+            }
+
+            if (!hitCache) {
+                AdbExecResult dsRes{};
+                AdbExecResult sdRes{};
+                bool isWirelessTcp = (targetDev->serial.find(':') != std::string::npos);
+
+                if (isWirelessTcp) {
+                    // Over WiFi/TCP ADB, run lightweight diskstats (~0.25s) before streaming /sdcard to keep wireless adbd rock-solid
                     dsRes = AdbManager::runAdb(AdbManager::buildDiskStatsCommand(serialArg), 25000);
-                });
-                std::thread tSdcard([&]() {
-                    sdRes = AdbManager::runAdb(buildSdcardScanCommand(serialArg, "", cfg.maxScanDepth), 150000);
-                });
-                tDisk.join();
-                tSdcard.join();
-                telemetry.threadsUsed = 2;
-            }
-            stopTicker();
+                    if (!g_cancelRequested.load(std::memory_order_relaxed)) {
+                        sdRes = AdbManager::runAdb(buildSdcardScanCommand(serialArg, "", cfg.maxScanDepth), 150000);
+                    }
+                    telemetry.threadsUsed = 1;
+                } else {
+                    std::thread tDisk([&]() {
+                        dsRes = AdbManager::runAdb(AdbManager::buildDiskStatsCommand(serialArg), 25000);
+                    });
+                    std::thread tSdcard([&]() {
+                        sdRes = AdbManager::runAdb(buildSdcardScanCommand(serialArg, "", cfg.maxScanDepth), 150000);
+                    });
+                    tDisk.join();
+                    tSdcard.join();
+                    telemetry.threadsUsed = 2;
+                }
+                stopTicker();
 
-            if (dsRes.cancelled || sdRes.cancelled) {
-                telemetry.wasCancelled.store(true, std::memory_order_relaxed);
-            }
-            if (dsRes.success && !dsRes.output.empty()) {
-                diskStats = AdbManager::parseDiskStats(dsRes.output);
-                if (diskStats.isValid) {
-                    AdbManager::saveSnapshot(snapPath, dsRes.output);
+                if (dsRes.cancelled || sdRes.cancelled) {
+                    telemetry.wasCancelled.store(true, std::memory_order_relaxed);
                 }
-            }
-            if (!sdRes.output.empty()) {
-                sdcardListing = std::move(sdRes.output);
-                AdbManager::saveSnapshot(sdcardSnapPath, sdcardListing);
-            }
-            if (!diskStats.isValid && sdcardListing.empty()) {
-                if (!cfg.quietMode) {
-                    std::cerr << "[ERROR] Connected device '" << targetDev->serial << "' returned empty or unreadable storage stats.\n";
+                if (dsRes.success && !dsRes.output.empty()) {
+                    diskStats = AdbManager::parseDiskStats(dsRes.output);
+                    if (diskStats.isValid && cfg.maxScanDepth < 0) {
+                        AdbManager::saveSnapshot(snapPath, dsRes.output);
+                    }
                 }
-                return nullptr;
+                if (!sdRes.output.empty()) {
+                    sdcardListing = std::move(sdRes.output);
+                    if (cfg.maxScanDepth < 0 && !sdRes.cancelled) {
+                        AdbManager::saveSnapshot(sdcardSnapPath, sdcardListing);
+                    }
+                }
+                if (!diskStats.isValid && sdcardListing.empty()) {
+                    if (!cfg.quietMode) {
+                        std::cerr << "[ERROR] Connected device '" << targetDev->serial << "' returned empty or unreadable storage stats.\n";
+                    }
+                    return nullptr;
+                }
             }
         } else {
             stopTicker();
@@ -1447,7 +1787,7 @@ public:
             outVol->isVolumeRoot = true;
         }
 
-        auto makeDir = [&](FsNode* parent, const std::wstring& name, int64_t allocBytes, NodeDiagTag tag = NodeDiagTag::None) -> FsNode* {
+        auto makeDetachedDir = [&](const std::wstring& name, int64_t allocBytes, NodeDiagTag tag = NodeDiagTag::None) -> FsNode* {
             wchar_t* pName = rootArena->copyWideString(name.c_str(), name.size());
             FsNode* node = rootArena->create<FsNode>();
             node->kind = EntryKind::Directory;
@@ -1455,6 +1795,11 @@ public:
             node->name = std::wstring_view(pName, name.size());
             node->allocatedBytes = allocBytes;
             node->logicalBytes = allocBytes;
+            return node;
+        };
+
+        auto makeDir = [&](FsNode* parent, const std::wstring& name, int64_t allocBytes, NodeDiagTag tag = NodeDiagTag::None) -> FsNode* {
+            FsNode* node = makeDetachedDir(name, allocBytes, tag);
             parent->appendChild(node, *rootArena);
             return node;
         };
@@ -1471,67 +1816,60 @@ public:
             return node;
         };
 
-        // Branch 1: App Private User Data (/data/data/) — excludes Clearable Cache (placed cleanly in Branch 4, zero double-count!)
-        FsNode* appDataDir = makeDir(root, L"[App Private Data (/data/data)]", diskStats.appDataBytes);
-        std::vector<AdbAppInfo> sortedData = diskStats.apps;
-        std::sort(sortedData.begin(), sortedData.end(), [](const auto& a, const auto& b) {
-            return a.dataBytes > b.dataBytes;
-        });
+        // Split primary /sdcard listing from optional extra mounts (/data/local/tmp and mounted /storage/<UUID>)
+        std::string primarySdcardListing;
+        std::vector<ExtraListingSection> extraListings;
+        splitExtraListingSections(sdcardListing, primarySdcardListing, extraListings);
 
-        int64_t otherSmallData = 0;
-        int64_t appDataSum = 0;
-        for (const auto& app : sortedData) {
-            if (app.dataBytes <= 0) continue;
-            appDataSum += app.dataBytes;
-            if (app.dataBytes < 2LL * 1024 * 1024) {
-                otherSmallData += app.dataBytes;
-                continue;
-            }
-            std::wstring appNameW = utf8ToWide(app.friendlyName) + L" [" + utf8ToWide(app.packageName) + L"]";
-            FsNode* appNode = makeDir(appDataDir, appNameW, app.dataBytes, NodeDiagTag::AndroidAppData);
-            makeFile(appNode, L"UserData (Databases & App Storage)", app.dataBytes);
-        }
-        if (otherSmallData > 0) {
-            makeFile(appDataDir, L"(Remaining Apps < 2 MB)", otherSmallData);
-        }
-        if (appDataDir->allocatedBytes <= 0 && appDataSum > 0) {
-            appDataDir->allocatedBytes = appDataSum;
-            appDataDir->logicalBytes = appDataSum;
-        }
-
-        // Branch 2: Installed App Binaries (/data/app/)
-        FsNode* appCodeDir = makeDir(root, L"[Installed App Binaries (/data/app)]", diskStats.appCodeBytes);
-        std::vector<AdbAppInfo> sortedCode = diskStats.apps;
-        std::sort(sortedCode.begin(), sortedCode.end(), [](const auto& a, const auto& b) {
-            return a.codeBytes > b.codeBytes;
-        });
-
-        int64_t otherSmallCode = 0;
-        int64_t appCodeSum = 0;
-        for (const auto& app : sortedCode) {
-            if (app.codeBytes <= 0) continue;
-            appCodeSum += app.codeBytes;
-            if (app.codeBytes < 20LL * 1024 * 1024) {
-                otherSmallCode += app.codeBytes;
-                continue;
-            }
-            std::wstring appNameW = utf8ToWide(app.friendlyName) + L" (Base APK & ART Code)";
-            makeFile(appCodeDir, appNameW, app.codeBytes);
-        }
-        if (otherSmallCode > 0) {
-            makeFile(appCodeDir, L"(Remaining App Binaries < 20 MB)", otherSmallCode);
-        }
-        if (appCodeDir->allocatedBytes <= 0 && appCodeSum > 0) {
-            appCodeDir->allocatedBytes = appCodeSum;
-            appCodeDir->logicalBytes = appCodeSum;
-        }
-
-        // Branch 3: Public User Storage (/sdcard) — REAL on-device directory tree (or fallback to diskstats media buckets)
-        FsNode* publicDir = makeDir(root, L"[Public User Storage (/sdcard)]", 0);
-        uint64_t sdcardFiles = populateTreeFromSdcardListing(sdcardListing, "/storage/emulated/0", publicDir, *rootArena);
+        // Build Public User Storage (/sdcard) FIRST so we can deduct /sdcard/Android/{data,media,obb}/<pkg>
+        // from dumpsys diskstats per-app buckets (splitting external cache/ into app.cacheBytes per Android StorageStatsManager!)
+        FsNode* publicDir = makeDetachedDir(L"[Public User Storage (/sdcard)]", 0);
+        uint64_t sdcardFiles = populateTreeFromSdcardListing(primarySdcardListing, "/storage/emulated/0", publicDir, *rootArena);
+        std::unordered_map<std::string, int64_t> sdcardDataByPkg;
+        std::unordered_map<std::string, int64_t> sdcardCacheByPkg;
+        std::unordered_map<std::string, int64_t> sdcardObbByPkg;
         if (sdcardFiles > 0) {
             publicDir->aggregateBottomUp();
             markOrphanedAppFolders(publicDir, diskStats.installedPackages);
+
+            for (FsNode* ch : publicDir->children) {
+                if (ch->isDirectory() && wideEqualsIgnoreCaseAscii(ch->name, L"android")) {
+                    for (FsNode* sub : ch->children) {
+                        if (!sub->isDirectory()) continue;
+                        bool isData  = wideEqualsIgnoreCaseAscii(sub->name, L"data");
+                        bool isMedia = wideEqualsIgnoreCaseAscii(sub->name, L"media");
+                        bool isObb   = wideEqualsIgnoreCaseAscii(sub->name, L"obb");
+                        if (!isData && !isMedia && !isObb) continue;
+                        for (FsNode* pkgNode : sub->children) {
+                            if (!pkgNode->isDirectory() || pkgNode->allocatedBytes <= 0) continue;
+                            std::string pkg = wideToUtf8(pkgNode->name);
+                            if (isData) {
+                                int64_t extCacheBytes = 0;
+                                for (FsNode* pkgChild : pkgNode->children) {
+                                    if (pkgChild->isDirectory() &&
+                                        (wideEqualsIgnoreCaseAscii(pkgChild->name, L"cache") ||
+                                         wideEqualsIgnoreCaseAscii(pkgChild->name, L"code_cache"))) {
+                                        extCacheBytes += pkgChild->allocatedBytes;
+                                    }
+                                }
+                                if (extCacheBytes > 0) {
+                                    sdcardCacheByPkg[pkg] += extCacheBytes;
+                                }
+                                int64_t extNonCacheData = (pkgNode->allocatedBytes > extCacheBytes)
+                                    ? (pkgNode->allocatedBytes - extCacheBytes) : 0;
+                                if (extNonCacheData > 0) {
+                                    sdcardDataByPkg[pkg] += extNonCacheData;
+                                }
+                            } else if (isMedia) {
+                                sdcardDataByPkg[pkg] += pkgNode->allocatedBytes;
+                            } else {
+                                sdcardObbByPkg[pkg] += pkgNode->allocatedBytes;
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
         } else {
             int64_t publicTotal = diskStats.photosBytes + diskStats.videosBytes + diskStats.audioBytes + diskStats.downloadsBytes;
             publicDir->allocatedBytes = publicTotal;
@@ -1552,7 +1890,135 @@ public:
             }
         }
 
-        // Branch 4: Safe Clearable Caches (sorted strictly by cacheBytes descending!)
+        // Deduct already-scanned /sdcard/Android/{data,media,obb}/<pkg> bytes from dumpsys app buckets (zero double-count!)
+        int64_t totalExtDataDedup  = 0;
+        int64_t totalExtCacheDedup = 0;
+        int64_t totalExtObbDedup   = 0;
+        for (auto& app : diskStats.apps) {
+            app.origDataBytes = app.dataBytes;
+            auto cit = sdcardCacheByPkg.find(app.packageName);
+            if (cit != sdcardCacheByPkg.end() && cit->second > 0 && app.cacheBytes > 0) {
+                int64_t dedup = (std::min)(app.cacheBytes, cit->second);
+                app.cacheBytes -= dedup;
+                totalExtCacheDedup += dedup;
+            }
+            auto dit = sdcardDataByPkg.find(app.packageName);
+            if (dit != sdcardDataByPkg.end() && dit->second > 0 && app.dataBytes > 0) {
+                int64_t dedup = (std::min)(app.dataBytes, dit->second);
+                app.dataBytes -= dedup;
+                totalExtDataDedup += dedup;
+            }
+            auto oit = sdcardObbByPkg.find(app.packageName);
+            if (oit != sdcardObbByPkg.end() && oit->second > 0 && app.codeBytes > 0) {
+                int64_t dedup = (std::min)(app.codeBytes, oit->second);
+                app.codeBytes -= dedup;
+                totalExtObbDedup += dedup;
+            }
+        }
+        if (totalExtCacheDedup > 0) {
+            diskStats.appCacheBytes = (diskStats.appCacheBytes > totalExtCacheDedup) ? (diskStats.appCacheBytes - totalExtCacheDedup) : 0;
+        }
+        if (totalExtDataDedup > 0) {
+            diskStats.appDataBytes = (diskStats.appDataBytes > totalExtDataDedup) ? (diskStats.appDataBytes - totalExtDataDedup) : 0;
+        }
+        if (totalExtObbDedup > 0) {
+            diskStats.appCodeBytes = (diskStats.appCodeBytes > totalExtObbDedup) ? (diskStats.appCodeBytes - totalExtObbDedup) : 0;
+        }
+        telemetry.crossPartitionDedupBytes = totalExtDataDedup + totalExtCacheDedup + totalExtObbDedup;
+        telemetry.diskstatsCacheAgeSec     = diskStats.diskstatsCacheAgeSec;
+        telemetry.diskstatsStale           = (diskStats.diskstatsCacheAgeSec > 3600);
+
+        // Branch 1: App Private User Data (/data/data/) — excludes Clearable Cache & /sdcard/Android/data (zero double-count!)
+        FsNode* appDataDir = makeDir(root, L"[App Private Data (/data/data)]", diskStats.appDataBytes);
+        std::vector<AdbAppInfo> sortedData = diskStats.apps;
+        std::sort(sortedData.begin(), sortedData.end(), [](const auto& a, const auto& b) {
+            return a.dataBytes > b.dataBytes;
+        });
+
+        int64_t appDataSum = 0;
+        for (const auto& app : sortedData) {
+            if (app.dataBytes <= 0) continue;
+            appDataSum += app.dataBytes;
+            std::wstring appNameW = utf8ToWide(app.friendlyName) + L" [" + utf8ToWide(app.packageName) + L"]";
+            FsNode* appNode = makeDir(appDataDir, appNameW, app.dataBytes, NodeDiagTag::AndroidAppData);
+            makeFile(appNode, L"Private UserData (Internal /data/data)", app.dataBytes);
+        }
+        if (appDataSum > 0 && (appDataDir->allocatedBytes <= 0 || appDataDir->allocatedBytes < appDataSum)) {
+            appDataDir->allocatedBytes = appDataSum;
+            appDataDir->logicalBytes = appDataSum;
+        }
+
+        // Branch 2: Installed App Binaries (/data/app/) + Dormant Heavy Shell App detection
+        auto isCoreSystemPackage = [](std::string_view pkg) -> bool {
+            return pkg == "android" || pkg == "androidhwext" ||
+                   pkg.rfind("com.android.", 0) == 0 ||
+                   pkg.rfind("com.google.android.gms", 0) == 0 ||
+                   pkg.rfind("com.google.android.webview", 0) == 0 ||
+                   pkg.rfind("com.huawei.harmonyos.", 0) == 0 ||
+                   pkg.rfind("com.huawei.hmos.", 0) == 0 ||
+                   pkg.rfind("com.huawei.system", 0) == 0 ||
+                   pkg.rfind("com.huawei.android.launcher", 0) == 0 ||
+                   pkg.rfind("com.miui.core", 0) == 0 ||
+                   pkg.rfind("com.oplus.system", 0) == 0 ||
+                   pkg.rfind("com.coloros.system", 0) == 0;
+        };
+
+        FsNode* appCodeDir = makeDir(root, L"[Installed App Binaries (/data/app)]", diskStats.appCodeBytes);
+        std::vector<AdbAppInfo> sortedCode = diskStats.apps;
+        std::sort(sortedCode.begin(), sortedCode.end(), [](const auto& a, const auto& b) {
+            return a.codeBytes > b.codeBytes;
+        });
+
+        int64_t appCodeSum = 0;
+        for (const auto& app : sortedCode) {
+            if (app.codeBytes <= 0) continue;
+            appCodeSum += app.codeBytes;
+            // Only flag user-installed third-party apps (`pm list packages -3`) as uninstallable dormant heavy apps!
+            bool isUserThirdParty = diskStats.hasUserPackageList
+                ? (diskStats.userInstalledPackages.count(app.packageName) > 0)
+                : !isCoreSystemPackage(app.packageName);
+            bool isDormantHeavy = (isUserThirdParty &&
+                                   app.codeBytes >= 150LL * 1024 * 1024 &&
+                                   app.origDataBytes <= 15LL * 1024 * 1024 &&
+                                   app.origDataBytes * 15 < app.codeBytes);
+            std::wstring appNameW = utf8ToWide(app.friendlyName) + L" [" + utf8ToWide(app.packageName) + L"]";
+            if (diskStats.hasUserPackageList) {
+                appNameW += isUserThirdParty ? L" [3rd-party]" : L" [system]";
+            }
+            if (isDormantHeavy) {
+                appNameW += L" (APK+ART, Data: " + utf8ToWide(humanBytes(app.origDataBytes)) + L")";
+                makeFile(appCodeDir, appNameW, app.codeBytes, NodeDiagTag::AndroidDormantApp);
+            } else {
+                appNameW += L" (Base APK & ART Code)";
+                makeFile(appCodeDir, appNameW, app.codeBytes);
+            }
+        }
+        if (appCodeSum > 0 && (appCodeDir->allocatedBytes <= 0 || appCodeDir->allocatedBytes < appCodeSum)) {
+            appCodeDir->allocatedBytes = appCodeSum;
+            appCodeDir->logicalBytes = appCodeSum;
+        }
+
+        // Branch 3: Attach Public User Storage (/sdcard) + optional /data/local/tmp & mounted external /storage/* volumes
+        root->appendChild(publicDir, *rootArena);
+
+        int64_t adbLocalTmpBytes = 0;
+        for (const auto& ex : extraListings) {
+            bool isLocalTmp = (ex.mountPath == "/data/local/tmp");
+            std::wstring label = isLocalTmp
+                ? L"[ADB Temp (/data/local/tmp)]"
+                : (L"[External Storage (" + utf8ToWide(ex.mountPath) + L")]");
+            FsNode* exDir = makeDetachedDir(label, 0);
+            uint64_t exFiles = populateTreeFromSdcardListing(ex.body, ex.mountPath, exDir, *rootArena);
+            if (exFiles > 0) {
+                exDir->aggregateBottomUp();
+                root->appendChild(exDir, *rootArena);
+                if (isLocalTmp) {
+                    adbLocalTmpBytes += exDir->allocatedBytes;
+                }
+            }
+        }
+
+        // Branch 4: Safe Clearable Caches (sorted strictly by cacheBytes descending; includes [packageName] for AI actionability!)
         FsNode* cacheDir = makeDir(root, L"[Safe Clearable Caches]", diskStats.appCacheBytes, NodeDiagTag::AndroidAppCache);
         std::vector<AdbAppInfo> sortedCache = diskStats.apps;
         std::sort(sortedCache.begin(), sortedCache.end(), [](const auto& a, const auto& b) {
@@ -1560,28 +2026,26 @@ public:
         });
 
         int64_t cacheSum = 0;
-        int64_t smallCacheSum = 0;
         for (const auto& app : sortedCache) {
             if (app.cacheBytes <= 0) continue;
             cacheSum += app.cacheBytes;
-            if (app.cacheBytes < 2LL * 1024 * 1024) {
-                smallCacheSum += app.cacheBytes;
-                continue;
-            }
-            std::wstring appNameW = utf8ToWide(app.friendlyName) + L" (App Cache)";
+            std::wstring appNameW = utf8ToWide(app.friendlyName) + L" [" + utf8ToWide(app.packageName) + L"] (App Cache)";
             makeFile(cacheDir, appNameW, app.cacheBytes, NodeDiagTag::AndroidAppCache);
-        }
-        if (smallCacheSum > 0) {
-            makeFile(cacheDir, L"(Remaining App Caches < 2 MB)", smallCacheSum);
         }
         if (cacheDir->allocatedBytes <= 0 && cacheSum > 0) {
             cacheDir->allocatedBytes = cacheSum;
             cacheDir->logicalBytes = cacheSum;
         }
 
-        // Branch 5: System & Other Partition Usage
+        // Branch 5: System & Other Partition Usage (+ detect stale dumpsys exceeding live df!)
         int64_t accounted = appDataDir->allocatedBytes + appCodeDir->allocatedBytes +
-                            publicDir->allocatedBytes + cacheDir->allocatedBytes;
+                            publicDir->allocatedBytes + cacheDir->allocatedBytes + adbLocalTmpBytes;
+        constexpr int64_t kStaleOverflowMargin = 128LL * 1024 * 1024;
+        if (usedBytes > 0 && accounted > usedBytes + kStaleOverflowMargin) {
+            telemetry.diskstatsStale = true;
+            telemetry.diskstatsExceedsLiveDf = true;
+            telemetry.diskstatsOverflowBytes = accounted - usedBytes;
+        }
         int64_t sysBytes = 0;
         if (usedBytes > accounted) {
             sysBytes = usedBytes - accounted;
